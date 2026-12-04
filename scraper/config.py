@@ -107,6 +107,7 @@ SECRET_FIELD_NAMES = (
     "CORPUS_API_READER_PASSWORD",
     "CORPUS_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS_JSON",
+    "GOOGLE_OAUTH_CLIENT_SECRET",
     "PLS_PASS",
     "PLS_PASS_B",
     "ARCHIVE_S3_SECRET_KEY",
@@ -858,6 +859,11 @@ class Settings(BaseSettings):
     GOOGLE_DRIVE_ENABLED: bool = Field(default=False)
     DRIVE_FOLDER_ROOT: str = Field(default="")
     GOOGLE_APPLICATION_CREDENTIALS_JSON: Optional[SecretStr] = Field(default=None)
+    # OAuth client for the Archive tab's Connect with Google button. Type must be
+    # "TVs and Limited Input devices" (the device-code flow). Blank = the button is not set up.
+    # A Web client already stored on a target keeps working; these values are not that token.
+    GOOGLE_OAUTH_CLIENT_ID: str = Field(default="")
+    GOOGLE_OAUTH_CLIENT_SECRET: SecretStr = Field(default=SecretStr(""))
     DRIVE_UPLOAD_CONCURRENCY: int = Field(default=2)
     DRIVE_CHUNK_SIZE_MB: int = Field(default=8)
     ARCHIVE_ENABLED: bool = Field(default=True)

@@ -1,10 +1,13 @@
 """/admin/archive — archive targets, mirror runs and reconcile_storage (Section 9 / 9A).
 
-"Connect Google Drive" (operator request, 24 September 2026): the operator pastes the OAuth
-client id and secret of their own Google Cloud project once, presses Connect, signs in on
-Google's page and presses Allow. The callback exchanges the code for a refresh token, creates the
-folder "SIKANDER AI Corpus" in their Drive and stores everything Fernet-encrypted in a
-google_drive target. No Google password ever reaches the service.
+Connect with Google (operator request, 4 December 2026): the Archive tab asks Google for a
+short device code. The person opens https://www.google.com/device, signs in there, and enters
+the code. The poll stores the refresh token the same way the older callback does. The OAuth
+client id and secret come from GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET, not from
+the form. No Google password ever reaches the service.
+
+The paste-keys path stays for a Web client that must write into a folder this app did not
+create (that needs the full Drive scope, which the device flow cannot ask for).
 """
 
 from __future__ import annotations
@@ -29,6 +32,14 @@ from scraper.database import get_db
 from scraper.models import ArchiveTarget
 from scraper.routers.auth import require_admin
 from scraper.storage.archive import ArchiveMirror, archive_status
+from scraper.storage.google_oauth_device import (
+    GoogleOAuthError,
+    account_email,
+    exchange_device_code,
+    find_or_create_corpus_folder,
+    refresh_access_token,
+    start_device_flow,
+)
 from scraper.tasks.archive_mirror import MIRROR_LOCK_KEY
 
 router = APIRouter(prefix="/admin/archive", tags=["archive"], dependencies=[Depends(require_admin)])
@@ -48,7 +59,9 @@ DRIVE_ROOT_FOLDER_NAME = "SIKANDER AI Corpus"
 _FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,}$")
 OAUTH_CALLBACK_PATH = "/oauth/google-drive/callback"
 _PENDING_KEY = "corpus:google_drive_oauth:{state}"
+_DEVICE_KEY = "corpus:google_drive_device:{poll_id}"
 _PENDING_TTL_SECONDS = 900
+_REVOKED_MARKERS = ("invalid_grant", "invalid_client", "unauthorized_client", "token has been expired or revoked", "revoked")
 
 
 class GoogleDriveConnect(BaseModel):
@@ -59,6 +72,15 @@ class GoogleDriveConnect(BaseModel):
     # Optional: the link (or id) of a folder that already exists in that Drive, for example the one
     # an earlier service wrote into. Empty: a new folder "SIKANDER AI Corpus" is created.
     folder: Optional[str] = Field(default=None, max_length=400)
+
+
+class GoogleDriveDeviceStart(BaseModel):
+    name: str = Field(default="google_drive", min_length=1, max_length=100)
+    mirror_login_session_rows: bool = True
+
+
+class GoogleDriveDevicePoll(BaseModel):
+    poll_id: str = Field(min_length=8, max_length=200)
 
 
 def folder_id_from(text: Optional[str]) -> Optional[str]:
@@ -77,6 +99,25 @@ async def _redis():
     import redis.asyncio as aioredis
 
     return aioredis.from_url(settings.REDIS_URL)
+
+
+def _server_oauth() -> tuple[str, str]:
+    client_id = (settings.GOOGLE_OAUTH_CLIENT_ID or "").strip()
+    secret = settings.GOOGLE_OAUTH_CLIENT_SECRET.get_secret_value().strip()
+    if len(client_id) < 10 or len(secret) < 6:
+        raise HTTPException(
+            409,
+            "Google sign-in is not set up on this server. The owner sets GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET once. You do not paste them here.",
+        )
+    return client_id, secret
+
+
+def server_oauth_configured() -> bool:
+    try:
+        _server_oauth()
+    except HTTPException:
+        return False
+    return True
 
 
 def _callback_url(request: Request) -> str:
@@ -158,6 +199,262 @@ async def google_drive_connect(body: GoogleDriveConnect, request: Request) -> Di
         "state": state,
     }
     return {"authorization_url": f"{GOOGLE_AUTH_URL}?{urlencode(params)}", "redirect_uri": redirect_uri, "expires_in_seconds": _PENDING_TTL_SECONDS}
+
+
+def _decode_redis(raw: Any) -> str:
+    return raw.decode() if isinstance(raw, bytes) else raw
+
+
+def _device_denial_message(error: str) -> str:
+    if error == "access_denied":
+        return "Google did not grant access. Press Connect with Google and allow the request."
+    if error in {"expired_token", "expired"}:
+        return "That code expired. Press Connect with Google for a new code."
+    if error == "no_refresh_token":
+        return "Google returned no lasting permission. On Google's screen remove this app under Security, Third-party access, then press Connect with Google again."
+    return f"Google refused the sign-in ({error}). Press Connect with Google again."
+
+
+async def _save_google_drive_grant(
+    db: AsyncSession,
+    *,
+    name: str,
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+    folder_id: str,
+    scope: str,
+    mirror_login_session_rows: bool,
+    account_email_value: Optional[str] = None,
+    folder_name: Optional[str] = None,
+) -> None:
+    payload: Dict[str, Any] = {
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "folder_id": folder_id,
+        "scope": scope or GOOGLE_DRIVE_SCOPE,
+    }
+    if account_email_value:
+        payload["account_email"] = account_email_value
+    if folder_name:
+        payload["folder_name"] = folder_name
+    existing = (await db.execute(select(ArchiveTarget).where(ArchiveTarget.name == name))).scalars().first()
+    t = existing or ArchiveTarget(name=name, target_type="google_drive")
+    t.target_type = "google_drive"
+    t.root_path = ""
+    t.enabled = True
+    t.mirror_login_session_rows = mirror_login_session_rows
+    t.consecutive_failures = 0
+    t.last_error = None
+    t.config_encrypted = settings.encrypt_value(json.dumps(payload))
+    if existing is None:
+        db.add(t)
+    await db.commit()
+
+
+@router.post("/google-drive/device/start")
+async def google_drive_device_start(body: GoogleDriveDeviceStart) -> Dict[str, Any]:
+    client_id, client_secret = _server_oauth()
+    if not settings.ENCRYPTION_KEY:
+        raise HTTPException(409, "ENCRYPTION_KEY is NOT CONFIGURED; the Drive permission cannot be stored")
+    try:
+        started = await start_device_flow(client_id)
+    except GoogleOAuthError as exc:
+        raise HTTPException(502, f"Google did not start sign-in ({exc.error}).") from exc
+    poll_id = secrets.token_urlsafe(32)
+    pending = {
+        "phase": "awaiting",
+        "device_code": started["device_code"],
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "interval": int(started["interval"]),
+        "name": body.name.strip(),
+        "mirror_login_session_rows": bool(body.mirror_login_session_rows),
+        "scope": GOOGLE_DRIVE_SCOPE,
+    }
+    r = await _redis()
+    try:
+        await r.set(_DEVICE_KEY.format(poll_id=poll_id), settings.encrypt_value(json.dumps(pending)), ex=int(started["expires_in"]))
+    finally:
+        await r.aclose()
+    return {
+        "poll_id": poll_id,
+        "user_code": started["user_code"],
+        "verification_url": started["verification_url"],
+        "expires_in_seconds": int(started["expires_in"]),
+        "interval": int(started["interval"]),
+    }
+
+
+@router.post("/google-drive/device/poll")
+async def google_drive_device_poll(body: GoogleDriveDevicePoll, db: AsyncSession = Depends(get_db)) -> Dict[str, Any]:
+    key = _DEVICE_KEY.format(poll_id=body.poll_id)
+    r = await _redis()
+    try:
+        raw = await r.get(key)
+        if not raw:
+            raise HTTPException(400, "This sign-in has expired or was already used. Press Connect with Google again.")
+        pending = json.loads(settings.decrypt_value(_decode_redis(raw)))
+        if pending.get("phase") != "granted":
+            result = await exchange_device_code(client_id=pending["client_id"], client_secret=pending["client_secret"], device_code=pending["device_code"])
+            if result["status"] == "pending":
+                interval = int(pending.get("interval") or 5)
+                if result.get("error") == "slow_down":
+                    interval += 5
+                    pending["interval"] = interval
+                    ttl = await r.ttl(key)
+                    await r.set(key, settings.encrypt_value(json.dumps(pending)), ex=ttl if isinstance(ttl, int) and ttl > 0 else _PENDING_TTL_SECONDS)
+                return {"status": "pending", "interval": interval}
+            if result["status"] != "ok":
+                await r.delete(key)
+                raise HTTPException(400, _device_denial_message(str(result.get("error") or "denied")))
+            pending["phase"] = "granted"
+            pending["access_token"] = result["access_token"]
+            pending["refresh_token"] = result["refresh_token"]
+            ttl = await r.ttl(key)
+            await r.set(key, settings.encrypt_value(json.dumps(pending)), ex=max(ttl if isinstance(ttl, int) and ttl > 0 else 0, 120))
+        refresh_token = str(pending.get("refresh_token") or "")
+        access_token = str(pending.get("access_token") or "")
+        if not refresh_token or not access_token:
+            await r.delete(key)
+            raise HTTPException(502, _device_denial_message("no_refresh_token"))
+        try:
+            folder_id, folder_name = await find_or_create_corpus_folder(access_token)
+            email = await account_email(access_token)
+        except GoogleOAuthError as exc:
+            raise HTTPException(
+                502,
+                f"Google granted access but the folder was not created ({exc.error}). Remove this app under your Google account's Security, Third-party access, then press Connect with Google again.",
+            ) from exc
+        consumed = await r.getdel(key)
+    finally:
+        await r.aclose()
+    if not consumed:
+        raise HTTPException(400, "This sign-in has expired or was already used. Press Connect with Google again.")
+    await _save_google_drive_grant(
+        db,
+        name=pending["name"],
+        client_id=pending["client_id"],
+        client_secret=pending["client_secret"],
+        refresh_token=refresh_token,
+        folder_id=folder_id,
+        scope=pending.get("scope") or GOOGLE_DRIVE_SCOPE,
+        mirror_login_session_rows=bool(pending.get("mirror_login_session_rows")),
+        account_email_value=email,
+        folder_name=folder_name,
+    )
+    return {"status": "connected", "account_email": email, "folder_name": folder_name}
+
+
+def _stored_config(target: ArchiveTarget) -> Dict[str, Any]:
+    if not target.config_encrypted:
+        return {}
+    data = json.loads(settings.decrypt_value(target.config_encrypted))
+    return data if isinstance(data, dict) else {}
+
+
+def _looks_revoked(text: Optional[str]) -> bool:
+    blob = (text or "").lower()
+    return any(mark in blob for mark in _REVOKED_MARKERS)
+
+
+def _scope_warning(scope: Optional[str]) -> Optional[str]:
+    if not scope or scope == GOOGLE_DRIVE_SCOPE or "drive.file" in scope:
+        return None
+    if scope == GOOGLE_DRIVE_FULL_SCOPE or scope.endswith("/auth/drive"):
+        return (
+            "This connection can write into a folder that already existed. "
+            "Reconnect with Google only sees files this service creates, so use it only when you want a new SIKANDER AI Corpus folder."
+        )
+    return None
+
+
+def _redact_config(text: Optional[str], cfg: Dict[str, Any]) -> Optional[str]:
+    if not text:
+        return None
+    for key in ("refresh_token", "client_secret", "access_token", "device_code"):
+        secret = cfg.get(key)
+        if secret and len(str(secret)) >= 6:
+            text = text.replace(str(secret), "[REDACTED]")
+    return text[:300]
+
+
+def _drive_status_body(
+    *,
+    connection: str,
+    verified: bool,
+    cfg: Optional[Dict[str, Any]] = None,
+    target: Optional[ArchiveTarget] = None,
+    email: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    cfg = cfg or {}
+    scope = cfg.get("scope")
+    return {
+        "server_oauth_configured": server_oauth_configured(),
+        "connection": connection,
+        "account_email": email or cfg.get("account_email") or None,
+        "folder_name": cfg.get("folder_name") or None,
+        "scope": scope or None,
+        "verified": verified,
+        "reason": reason,
+        "scope_warning": _scope_warning(scope),
+        "enabled": None if target is None else bool(target.enabled),
+        "last_error": _redact_config(target.last_error if target is not None else None, cfg),
+    }
+
+
+async def _drive_target(db: AsyncSession) -> Optional[ArchiveTarget]:
+    rows = (await db.execute(select(ArchiveTarget).where(ArchiveTarget.target_type == "google_drive").order_by(ArchiveTarget.created_at))).scalars().all()
+    for target in rows:
+        if target.name == "google_drive":
+            return target
+    return rows[0] if rows else None
+
+
+@router.get("/google-drive/status")
+async def google_drive_status(db: AsyncSession = Depends(get_db)) -> Dict[str, Any]:
+    target = await _drive_target(db)
+    if target is None:
+        return _drive_status_body(connection="not_connected", verified=False)
+    cfg = _stored_config(target)
+    refresh = str(cfg.get("refresh_token") or "")
+    client_id = str(cfg.get("client_id") or "")
+    client_secret = str(cfg.get("client_secret") or "")
+    if not refresh or not client_id or not client_secret:
+        return _drive_status_body(
+            connection="reconnect_required",
+            verified=False,
+            cfg=cfg,
+            target=target,
+            reason="Google Drive is not signed in. Press Reconnect with Google.",
+        )
+    checked = await refresh_access_token(client_id=client_id, client_secret=client_secret, refresh_token=refresh)
+    if checked["status"] == "revoked":
+        return _drive_status_body(
+            connection="reconnect_required",
+            verified=False,
+            cfg=cfg,
+            target=target,
+            reason="Google revoked this sign-in. Press Reconnect with Google and allow access again.",
+        )
+    if checked["status"] != "ok":
+        if _looks_revoked(target.last_error):
+            return _drive_status_body(
+                connection="reconnect_required",
+                verified=False,
+                cfg=cfg,
+                target=target,
+                reason="Google revoked this sign-in. Press Reconnect with Google and allow access again.",
+            )
+        return _drive_status_body(connection="connected", verified=False, cfg=cfg, target=target)
+    email = await account_email(checked["access_token"])
+    if email and cfg.get("account_email") != email:
+        cfg["account_email"] = email
+        target.config_encrypted = settings.encrypt_value(json.dumps(cfg))
+        await db.commit()
+    return _drive_status_body(connection="connected", verified=True, cfg=cfg, target=target, email=email)
 
 
 def _page(title: str, body: str, status_code: int = 200) -> HTMLResponse:

@@ -126,46 +126,73 @@ Re-running the same command later (with the token lines again while private) upd
 
 ## 3a. Connect Google Drive (copies of the judgments in your own Drive)
 
-The service cannot sign in to Google with a username and password; Google allows a program in
-only through an "OAuth client" that belongs to your Google account. Creating one is done once
-and takes about ten clicks. After that, connecting is a button and Google's own sign-in page.
+The Archive tab's **Connect with Google** button uses Google's device sign-in. The page shows a
+short code and a link to https://www.google.com/device. You sign in on Google's page and enter
+the code. Nothing asks you to paste a client id or a secret, and there is no redirect URI, so
+the same button works on a raw IP and on an sslip.io hostname.
 
-**Once, in Google's console (about ten minutes):**
+The button needs a one-time OAuth client of type **TVs and Limited Input devices** on the
+server. A Web application client cannot be reused for this button: Google fixes the type when
+the client is created, and the device flow rejects a Web client. The refresh token already
+stored on a server keeps copying without this client. Do not press **Reconnect with Google** on
+a server that is already copying unless you mean to sign in again.
+
+**Once, in Google's console:**
 
 1. Open https://console.cloud.google.com and sign in with the Google account whose Drive should
-   hold the copies.
-2. At the top, open the project menu and press **New project**. Name it `SIKANDER Corpus`, press
-   **Create**, then make sure it is selected in the project menu.
-3. In the left menu open **APIs & Services → Library**, search for **Google Drive API**, open it
-   and press **Enable**.
-4. Open **APIs & Services → OAuth consent screen** (Google may call it "Google Auth platform →
-   Branding"). Choose **External**, press **Create**. App name `SIKANDER Corpus`, your e-mail as
-   the support e-mail and as the developer contact, then **Save and continue** through the
-   remaining steps (no scopes need adding here).
-5. Under **Audience** (or on the consent screen page) press **Publish app** and confirm. This
-   matters: an app left in "Testing" loses its permission after seven days.
-6. Open **APIs & Services → Credentials**, press **Create credentials → OAuth client ID**.
-   Application type **Web application**, name `SIKANDER dashboard`. Under **Authorised redirect
-   URIs** press **Add URI** and enter exactly your dashboard address followed by
-   `/oauth/google-drive/callback`, for example `https://corpus.example.com/oauth/google-drive/callback`
-   or `https://203.0.113.10/oauth/google-drive/callback`. Press **Create**.
-7. Google shows a **Client ID** (ends in `.apps.googleusercontent.com`) and a **Client secret**
-   (starts with `GOCSPX-`). Copy both.
+   hold the copies (the same account already used on the main server).
+2. At the top, select the existing project. Do not create a second project. If this is the first
+   time, create a project named `SIKANDER Corpus` and select it.
+3. Open **APIs & Services → Library**, search for **Google Drive API**, and press **Enable** if
+   it is not already enabled.
+4. Open **APIs & Services → OAuth consent screen** (Google may call it "Google Auth platform").
+   If there is no app yet: choose **External**, app name `SIKANDER Corpus`, your email as support
+   email and developer contact, and save. Under **Audience**, press **Publish app**. An app left
+   in Testing loses its permission after seven days.
+5. Open **APIs & Services → Credentials → Create credentials → OAuth client ID**.
+   Application type **TVs and Limited Input devices**. Name `SIKANDER Connect`. Press **Create**.
+6. Copy the **Client ID** and the **Client secret**. Do not put them in git or in a chat.
 
-**Then, on the dashboard (one minute):**
+**Once, on each server** (the value never goes on the command line, and never into git):
 
-8. Open the **Archive storage** tab, paste the client id and client secret, keep *include
-   PakistanLawSite judgments* ticked, press **Connect Google Drive**. To keep writing into a
-   folder that already exists in that Drive (the one an earlier service filled, such as
-   *SIKANDER_AI_Corpus_Archive*), paste its link into *Existing folder link* first; the service
-   then asks Google for permission over that Drive rather than only over files it creates, and
-   the callback refuses a link that is not a reachable folder.
-9. Google's sign-in page opens: enter your Google username and password, and if Google says the
-   app is not verified press *Advanced* and continue (it is your own app; the only permission it
-   asks for is to manage files it creates itself). Press **Allow**.
-10. You land back on the service with "Google Drive connected". A folder named **SIKANDER AI
-    Corpus** now exists in your Drive; the service copies judgments into it every 30 minutes and
-    the Archive storage tab and the `/status` page show how many.
+7. On the server, set two shell variables from the Google page, then write them into `.env`:
+   `export GOOGLE_OAUTH_CLIENT_ID='the client id'`
+   `export GOOGLE_OAUTH_CLIENT_SECRET='the client secret'`
+   `printf '%s' "$GOOGLE_OAUTH_CLIENT_ID" | python3 /opt/ssa-scraper/cloud/set_env.py GOOGLE_OAUTH_CLIENT_ID`
+   `printf '%s' "$GOOGLE_OAUTH_CLIENT_SECRET" | python3 /opt/ssa-scraper/cloud/set_env.py GOOGLE_OAUTH_CLIENT_SECRET`
+   `unset GOOGLE_OAUTH_CLIENT_ID GOOGLE_OAUTH_CLIENT_SECRET`
+8. `cd /opt/ssa-scraper && docker compose up -d --force-recreate api`
+   Only the API reads these two values, to start a sign-in. Copying uses the permission already
+   stored in the database.
+
+**Then, on the dashboard:**
+
+9. Open **Archive storage**. The line under Google Drive says whether it is connected and, after
+   a successful check, the Google account email. Keep *include PakistanLawSite judgments* ticked.
+   Press **Connect with Google** (or **Reconnect with Google** when the permission is missing or
+   Google has revoked it).
+10. Open https://www.google.com/device, enter the code shown on the dashboard, sign in, and press
+    Allow. If Google says the app is not verified, press Advanced and continue. Leave the
+    dashboard open; it waits and then says connected. A folder named **SIKANDER AI Corpus** is
+    created, or reused when this app can already see one of that name. Judgments are copied into
+    that folder every 30 minutes.
+
+**What this sign-in can and cannot see.** The device client may only ask for
+`https://www.googleapis.com/auth/drive.file`. The mirror creates folders and files
+(`files().create`) under the corpus folder and reads those back. It does not change or delete
+other files. A folder created by a different Google Cloud project, or by hand, is invisible.
+The main server's existing connection is left as it is. Reconnecting replaces the stored
+permission with this client's permission. In the same Google Cloud project, Drive usually still
+shows the folder that project created; if it does not, a new **SIKANDER AI Corpus** folder is
+created and later copies go there. The old folder stays in Drive.
+
+**Advanced (existing folder, Web client).** Open *Advanced: paste an OAuth client* only when the
+copies must continue in a folder this app did not create. That form still takes a Web
+application client id and secret and, when a folder link is pasted, asks for full Drive access.
+Google rejects a redirect URI that is a raw IP. Register
+`https://YOUR-HOST/oauth/google-drive/callback` on that Web client (for the hostname host,
+`https://134-122-92-177.sslip.io/oauth/google-drive/callback`). The device button does not use
+that URI.
 
 **One deployment switch:** PakistanLawSite judgments are copied only when the deployment flag
 `MIRROR_LOGIN_SESSION_ROWS` is on as well (specification 7.6). Run the **deploy-cloud** workflow
@@ -173,7 +200,8 @@ once with *mirror_login_session_rows* set to `true`; public-court judgments are 
 
 The client secret and the permission Google grants are stored Fernet-encrypted in the
 `archive_targets` table and never echoed by the API. To revoke, remove the app under your Google
-account's *Security → Third-party access*, and disable the target on the dashboard.
+account's *Security → Third-party access*, and disable the target on the dashboard. The Archive
+tab then shows **Reconnect with Google**.
 
 ## 4. Operating
 
