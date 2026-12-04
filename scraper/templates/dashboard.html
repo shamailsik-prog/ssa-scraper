@@ -100,16 +100,29 @@
   </div>
   <div id="archive" hidden>
     <section>
-      <h2>Connect Google Drive</h2>
-      <p class="note">Paste the OAuth client id and secret from your Google Cloud project once (the steps are in docs/CLOUD_DEPLOYMENT.md, "Connect Google Drive"), press Connect, sign in on Google's page with your Google username and password, press Allow. The service creates the folder "SIKANDER AI Corpus" in your Drive and copies judgments into it every 30 minutes, or, when you paste the link of a folder that already exists (for example the one an earlier service wrote into), it writes into that folder. Your Google password never reaches this service.</p>
+      <h2>Google Drive</h2>
+      <p id="gdStatus" class="note">Checking Google Drive…</p>
+      <p class="note">Press Connect with Google. A short code appears here. Open <a href="https://www.google.com/device" target="_blank" rel="noopener">https://www.google.com/device</a>, sign in with your Google username and password, and enter the code. This service never sees your password. It creates a folder named <strong>SIKANDER AI Corpus</strong> and copies judgments into that folder only. It cannot open a folder that another program already created.</p>
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-        <label>Client id <input id="gdClientId" size="40" autocomplete="off"></label>
-        <label>Client secret <input id="gdClientSecret" type="password" size="28" autocomplete="off"></label>
-        <label>Existing folder link (optional) <input id="gdFolder" size="44" autocomplete="off" placeholder="https://drive.google.com/drive/folders/…"></label>
         <label><input id="gdMirrorPls" type="checkbox" checked> include PakistanLawSite judgments</label>
-        <button class="primary" onclick="connectDrive()">Connect Google Drive</button>
+        <button class="primary" id="gdConnect" type="button" onclick="connectWithGoogle()">Connect with Google</button>
         <span id="gdMeta" class="note"></span>
       </div>
+      <div id="gdDevice" hidden>
+        <p>On your phone or computer, open <a id="gdDeviceLink" href="https://www.google.com/device" target="_blank" rel="noopener">https://www.google.com/device</a> and enter this code:</p>
+        <p id="gdUserCode" style="font:700 32px/1.2 ui-monospace,Consolas,monospace;letter-spacing:.14em"></p>
+        <p id="gdWait" class="note">Waiting for you to allow access on Google…</p>
+      </div>
+      <details id="gdAdvanced">
+        <summary>Advanced: paste an OAuth client (an existing folder)</summary>
+        <p class="note">Paste the OAuth client id and secret from a Web application client when you must keep writing into a folder that already exists. That path asks Google for full Drive access. A raw IP address cannot be a redirect URI; use a hostname. Your Google password never reaches this service.</p>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px">
+          <label>Client id <input id="gdClientId" size="40" autocomplete="off"></label>
+          <label>Client secret <input id="gdClientSecret" type="password" size="28" autocomplete="off"></label>
+          <label>Existing folder link (optional) <input id="gdFolder" size="44" autocomplete="off" placeholder="https://drive.google.com/drive/folders/…"></label>
+          <button type="button" onclick="connectDrive()">Connect Google Drive</button>
+        </div>
+      </details>
     </section>
     <section>
       <h2>Archive targets</h2>
@@ -282,7 +295,80 @@ async function post(url,body){
   if(!r.ok) throw Error((d&&d.detail)||r.status);
   return d;
 }
+let gdTimer=null;
+let gdPolling=false;
+function stopDrivePoll(){ if(gdTimer){ clearTimeout(gdTimer); gdTimer=null; } gdPolling=false; }
+async function loadDriveConnect(){
+  try{ renderDrive(await get('/admin/archive/google-drive/status')); }
+  catch(e){ $('gdStatus').textContent='could not read Google Drive: '+e.message; }
+}
+function renderDrive(s){
+  const st=$('gdStatus'), btn=$('gdConnect');
+  const email=s.account_email?(' as '+s.account_email):'';
+  btn.disabled=!s.server_oauth_configured;
+  if(s.connection==='connected'){
+    st.textContent='Connected'+email+(s.verified===false?' (could not confirm with Google just now)':'')+(s.server_oauth_configured?'':'. Copying continues. Reconnecting needs the one-time Google client on the server.');
+    st.className='note ok';
+    btn.textContent='Reconnect with Google';
+    btn.className='';
+  }else if(s.connection==='reconnect_required'){
+    st.textContent=s.reason||'Google Drive needs to be connected again.';
+    st.className='note bad';
+    btn.textContent='Reconnect with Google';
+    btn.className='primary';
+  }else{
+    st.textContent=s.server_oauth_configured?'Not connected. Press Connect with Google. A short code will appear; you enter it on Google\'s page.':'Connect with Google is not set up on this server yet. The owner adds the Google client once. You do not paste keys. Advanced below still accepts a client id and secret.';
+    st.className='note';
+    btn.textContent='Connect with Google';
+    btn.className='primary';
+  }
+  if(s.scope_warning && !gdPolling) $('gdMeta').textContent=s.scope_warning;
+}
+async function connectWithGoogle(){
+  stopDrivePoll();
+  $('gdDevice').hidden=true;
+  $('gdMeta').textContent='Asking Google for a code…';
+  try{
+    const d=await post('/admin/archive/google-drive/device/start',{mirror_login_session_rows:$('gdMirrorPls').checked});
+    $('gdUserCode').textContent=d.user_code||'';
+    const link=d.verification_url||'https://www.google.com/device';
+    $('gdDeviceLink').href=link;
+    $('gdDevice').hidden=false;
+    $('gdWait').textContent='Waiting for you to allow access on Google…';
+    $('gdStatus').textContent='Enter the code on Google. This page waits until you allow access.';
+    $('gdStatus').className='note';
+    $('gdMeta').textContent='Leave this page open.';
+    gdPolling=true;
+    pollDrive(d.poll_id, d.interval||5);
+  }catch(e){ $('gdMeta').textContent=String(e.message||e); }
+}
+function pollDrive(pollId, interval){
+  const wait=Math.max(5, Number(interval)||5)*1000;
+  gdTimer=setTimeout(async()=>{
+    try{
+      const d=await post('/admin/archive/google-drive/device/poll',{poll_id:pollId});
+      if(d.status==='pending'){
+        $('gdWait').textContent='Waiting for you to allow access on Google…';
+        pollDrive(pollId, d.interval||5);
+        return;
+      }
+      if(d.status==='connected'){
+        stopDrivePoll();
+        $('gdDevice').hidden=true;
+        $('gdMeta').textContent='Connected'+(d.account_email?' as '+d.account_email:'')+(d.folder_name?' · folder '+d.folder_name:'');
+        loadArchive();
+        return;
+      }
+      stopDrivePoll();
+      $('gdMeta').textContent='Unexpected answer from the server.';
+    }catch(e){
+      stopDrivePoll();
+      $('gdMeta').textContent=String(e.message||e);
+    }
+  }, wait);
+}
 async function loadArchive(){
+  loadDriveConnect();
   try{
     const d=await get('/admin/archive');
     const flag=d.mirror_login_session_rows_deployment_flag;

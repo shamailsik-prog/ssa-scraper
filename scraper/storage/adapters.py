@@ -389,6 +389,10 @@ class GoogleDriveAdapter(ArchiveAdapter):
       has been added to.
 
     Every call passes ``supportsAllDrives`` so a ``folder_id`` inside a Shared Drive works.
+
+    Writes are ``files().create`` only: folders and files this app creates. The Connect with
+    Google device flow grants ``drive.file``, which can see those and cannot open a folder
+    created by another app. Listing and reading stay inside folders this app can already see.
     """
 
     target_type = "google_drive"
