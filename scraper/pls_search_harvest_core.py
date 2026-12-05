@@ -146,6 +146,8 @@ _ZERO_RESULT_PAGE_RE = re.compile(
 _REQUEUE_STATUSES = frozenset({"failed", "paused", "pending", "split"})
 PARENT_WALK_CURSOR_KEY = "harvest_parent_walk"
 PARENT_WALK_DONE_CURSOR_KEY = "harvest_parent_walk_done"
+# Page the last capped walk reached. The next arm continues there instead of page 1.
+PARENT_WALK_RESUME_KEY = "harvest_parent_walk_resume"
 # A split parent's children are finished when every one of these statuses is set.
 # failed and pending are not finished: those children still have work.
 _FINISHED_CHILD_STATUSES = frozenset({"done", "done_unlinked", "skipped"})
@@ -321,6 +323,9 @@ def parent_walk_cursor_state(cursor: Optional[Dict[str, Any]]) -> Dict[str, Any]
         kept[PARENT_WALK_CURSOR_KEY] = True
     if body.get(PARENT_WALK_DONE_CURSOR_KEY):
         kept[PARENT_WALK_DONE_CURSOR_KEY] = True
+    resume = body.get(PARENT_WALK_RESUME_KEY)
+    if isinstance(resume, dict) and resume:
+        kept[PARENT_WALK_RESUME_KEY] = dict(resume)
     return kept
 
 
