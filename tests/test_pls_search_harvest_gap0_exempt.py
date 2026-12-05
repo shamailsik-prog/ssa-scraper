@@ -287,6 +287,10 @@ async def test_exempt_budget_caps_historical_gap0_inside_the_window(db, monkeypa
     db.add(waiting)
     await db.commit()
 
+    recent.status = "done"
+    recent.cursor_json = {harvest.GAP0_EXEMPT_CLAIM_AT_KEY: (now - timedelta(minutes=10)).isoformat()}
+    await db.commit()
+
     _enable(monkeypatch, budget=1)
     assert await _claim(db) is None
 
@@ -294,3 +298,52 @@ async def test_exempt_budget_caps_historical_gap0_inside_the_window(db, monkeypa
     row = await _claim(db)
     assert row is not None
     assert row.query_key == waiting.query_key
+
+
+@pytest.mark.asyncio
+async def test_exempt_budget_counts_a_finished_claim_after_the_flag_is_consumed(db, monkeypatch):
+    """A positive budget counts the claim, not the row's later status or flag.
+
+    The operator flag is removed when the row is claimed, and a historical row
+    that finishes is done. Both still occupy the window.
+    """
+    _enable(monkeypatch, budget=0)
+    now = datetime.now(timezone.utc)
+    requeued = _row(
+        query_key="search:reporter=CLD|year=2025",
+        query_json={"reporter": "CLD", "year": 2025},
+        status="pending",
+        last_run_at=now - timedelta(minutes=30),
+        cursor_json={harvest.OPERATOR_REQUEUE_CURSOR_KEY: True},
+    )
+    waiting = _row(
+        query_key="search:reporter=PLD|year=1947",
+        query_json={"reporter": "PLD", "year": 1947},
+        status="pending",
+        priority=PRE_FRONTIER_PRIORITY_BASE + 1,
+        last_run_at=None,
+    )
+    db.add(requeued)
+    db.add(waiting)
+    await db.commit()
+
+    claimed = await _claim(db)
+    assert claimed is not None
+    assert claimed.query_key == requeued.query_key
+    assert harvest.OPERATOR_REQUEUE_CURSOR_KEY not in (claimed.cursor_json or {})
+    stamp = (claimed.cursor_json or {}).get(harvest.GAP0_EXEMPT_CLAIM_AT_KEY)
+    assert stamp
+    assert datetime.fromisoformat(stamp) >= now - timedelta(minutes=1)
+
+    claimed.status = "done"
+    await db.commit()
+    _enable(monkeypatch, budget=1)
+    assert await _claim(db) is None
+
+
+def test_done_cursor_keeps_the_exempt_claim_stamp():
+    from scraper.pls_search_harvest_core import cursor_reset_for_done
+
+    stamp = "2026-12-05T10:00:00+00:00"
+    kept = cursor_reset_for_done({"page": 4, "row_index": 2, harvest.GAP0_EXEMPT_CLAIM_AT_KEY: stamp})
+    assert kept[harvest.GAP0_EXEMPT_CLAIM_AT_KEY] == stamp

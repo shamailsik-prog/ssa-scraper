@@ -148,6 +148,9 @@ PARENT_WALK_CURSOR_KEY = "harvest_parent_walk"
 PARENT_WALK_DONE_CURSOR_KEY = "harvest_parent_walk_done"
 # Page the last capped walk reached. The next arm continues there instead of page 1.
 PARENT_WALK_RESUME_KEY = "harvest_parent_walk_resume"
+# ISO time of an exempt gap-0 claim. The window budget counts this after the row
+# is done and after the operator flag has been consumed.
+GAP0_EXEMPT_CLAIM_AT_KEY = "harvest_gap0_exempt_at"
 # A split parent's children are finished when every one of these statuses is set.
 # failed and pending are not finished: those children still have work.
 _FINISHED_CHILD_STATUSES = frozenset({"done", "done_unlinked", "skipped"})
@@ -847,6 +850,9 @@ def fresh_cursor_keeping_annexure_state(cursor: Optional[Dict[str, Any]]) -> Dic
     samples = list((cursor or {}).get("unresolved_samples") or [])
     if samples:
         kept["unresolved_samples"] = samples
+    stamp = (cursor or {}).get(GAP0_EXEMPT_CLAIM_AT_KEY)
+    if stamp:
+        kept[GAP0_EXEMPT_CLAIM_AT_KEY] = stamp
     return kept
 
 
@@ -980,6 +986,9 @@ def gap_diagnostics_slice(cursor: Dict[str, Any]) -> Dict[str, Any]:
         out["count_only_gap"] = cursor["count_only_gap"]
     out.update(annexure_cursor_state(cursor))
     out.update(lease_cursor_state(cursor))
+    stamp = cursor.get(GAP0_EXEMPT_CLAIM_AT_KEY)
+    if stamp:
+        out[GAP0_EXEMPT_CLAIM_AT_KEY] = stamp
     return out
 
 

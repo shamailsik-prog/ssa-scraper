@@ -490,7 +490,8 @@ class Settings(BaseSettings):
             "How many seed-historical or pls_admin-requeued gap-0 rows may run inside one 6h window "
             "while GAP_FOCUS is on. 0 (the default) does not add a window cap: each slot still claims "
             "one row per tick, so the historical backlog and a requeued row proceed at the normal pace. "
-            "A positive value pauses further exempt rows once that many have last_run_at inside the window. "
+            "A positive value pauses further exempt rows once that many claims were stamped inside the "
+            "window, including after the row is done and after its requeue flag is consumed. "
             "Ordinary gap-0 rows keep the one-per-window rule either way."
         ),
     )

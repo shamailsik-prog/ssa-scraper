@@ -84,6 +84,7 @@ from scraper.pls_search_harvest_core import (
     PARENT_WALK_CURSOR_KEY,
     PARENT_WALK_DONE_CURSOR_KEY,
     PARENT_WALK_RESUME_KEY,
+    GAP0_EXEMPT_CLAIM_AT_KEY,
     PRE_FRONTIER_PRIORITY_BASE,
     is_citation_only_query,
     normalise_reporter,
@@ -875,22 +876,19 @@ def _exempt_gap0_budget_open(cutoff: datetime, *, slot: Optional[int], take_over
     """Whether another exempt gap-0 row may run inside this window.
 
     0 (the default) is no window cap: each slot still claims one row per tick.
-    A positive budget pauses further exempt rows once that many already have
-    last_run_at inside the window.
+    A positive budget counts harvest_gap0_exempt_at stamps inside the window,
+    including after the row is done and after its operator flag is consumed.
     """
     budget = int(getattr(settings, "PLS_SEARCH_HARVEST_GAP0_EXEMPT_BUDGET", 0) or 0)
     if budget <= 0:
         return true()
     recent = aliased(PlsSearchHarvestQuery)
+    stamp = recent.cursor_json[GAP0_EXEMPT_CLAIM_AT_KEY].astext
     stmt = select(func.count(recent.id)).where(
         recent.source_name == SOURCE_NAME,
-        recent.status.in_(("pending", "in_progress")),
-        _remaining_gap_sql(recent) <= 0,
-        recent.last_run_at.is_not(None),
-        recent.last_run_at >= cutoff,
-        ~citation_only_sql_clause(recent),
-        _gap0_throttle_exempt_clause(recent),
-        _cursor_flag_absent(recent, GAP0_STALE_RELEASE_KEY),
+        stamp.is_not(None),
+        stamp != "",
+        stamp >= cutoff.isoformat(),
     )
     counted = _scoped(stmt, recent, slot=slot, take_over=take_over).scalar_subquery()
     return counted < budget
@@ -1256,6 +1254,31 @@ def _consume_reclaim_flag(row: PlsSearchHarvestQuery) -> None:
     row.cursor_json = cursor
 
 
+def _row_gap0_exempt(row: PlsSearchHarvestQuery) -> bool:
+    """Python twin of _gap0_throttle_exempt_clause, for the row about to be claimed."""
+    if is_citation_only_query(row.query_json) or _ledger_gap(row) > 0:
+        return False
+    cursor = row.cursor_json or {}
+    if cursor.get(OPERATOR_REQUEUE_CURSOR_KEY):
+        return True
+    if _row_is_pre_frontier(row):
+        return True
+    return int(row.priority or 0) >= PRE_FRONTIER_PRIORITY_BASE
+
+
+def _note_exempt_gap0_claim(row: PlsSearchHarvestQuery, now: datetime) -> None:
+    """Remember this exempt gap-0 claim for the window budget.
+
+    The operator flag is consumed on this claim, and a finished row leaves
+    pending. The stamp stays so a positive budget still counts the claim.
+    """
+    if not _row_gap0_exempt(row):
+        return
+    cursor = dict(row.cursor_json or {})
+    cursor[GAP0_EXEMPT_CLAIM_AT_KEY] = now.isoformat()
+    row.cursor_json = cursor
+
+
 def _consume_cursor_flag(row: PlsSearchHarvestQuery, key: str) -> None:
     cursor = dict(row.cursor_json or {})
     if key not in cursor:
@@ -1337,6 +1360,8 @@ async def claim_next_query(
             except SessionLockHeld:
                 await lock.release()
                 continue
+            claimed_at = datetime.now(timezone.utc)
+            _note_exempt_gap0_claim(row, claimed_at)
             _consume_reclaim_flag(row)
             _consume_cursor_flag(row, OPERATOR_REQUEUE_CURSOR_KEY)
             _consume_cursor_flag(row, GAP0_STALE_RELEASE_KEY)
@@ -1344,7 +1369,7 @@ async def claim_next_query(
             row.slot = slot
             # stamped at once, so a row that ends its run early (an interrupted page) goes behind its equals.
             # cursor_json, counters, and last_error stay so a done/split gap can resume without a reopen wipe.
-            row.last_run_at = datetime.now(timezone.utc)
+            row.last_run_at = claimed_at
             await db.commit()
             return row, lock
     await db.commit()  # ends the transaction that held the candidates' row locks
