@@ -608,7 +608,7 @@ async def test_promotion_upgrade_clears_overlay_and_requeues_headnote_backfills(
     from scraper.parsers.text_cleaner import clean_html
 
     citation = "PLD 2024 SC 903"
-    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2006K903"
+    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2024K903"
     digest = "Notes on Cases\nDigest only"
     existing = Judgment(
         canonical_citation=citation,

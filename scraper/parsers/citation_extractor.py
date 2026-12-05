@@ -98,6 +98,10 @@ def _letters(abbr: str) -> str:
     return r"\.?\s*".join(re.escape(ch) for ch in abbr) + r"\.?"
 
 
+# OCR often reads the D of "P L D" as 0 or O: "P L 0 1997 Karachi 306".
+_PLD_LETTERS = r"P\.?\s*L\.?\s*[D0O]\.?"
+
+
 # Year-first reporters: "2025 SCMR 1967", "2025 S C M R 1967", "2023 CLC (Lahore) 789", "2019 YLR Note 120"
 _COURT_PAREN = r"(?:\(\s*(?P<court>[A-Za-z\s\.\-&]+?)\s*\))?"
 # The N must be its own word. A glued N is a notes-edition code (YLRN), not this note word.
@@ -117,7 +121,7 @@ def _year_first(token: str, *, court: bool = True, note: bool = True) -> re.Patt
 CITATION_PATTERNS: Dict[str, re.Pattern] = {
     "PLD": re.compile(
         rf"""
-        \b{_letters("PLD")}
+        \b{_PLD_LETTERS}
         \s*
         (?P<year>19\d{{2}}|20\d{{2}})
         \s+
@@ -135,6 +139,18 @@ CITATION_PATTERNS: Dict[str, re.Pattern] = {
         re.IGNORECASE,
     ),
     "CLC": _year_first(_letters("CLC")),
+    # Some CLC heads print the reporter first ("C.L.C. 1993 1580"). A year-first
+    # "1993 CLC 2010" must not be re-read as reporter-first on the page number.
+    "CLC_RF": re.compile(
+        r"(?<!(?:19|20)\d{2} )\b"
+        + _letters("CLC")
+        + r"\s+(?P<year>19\d{2}|20\d{2})"
+        + r"\s*"
+        + _COURT_PAREN
+        + _NOTE
+        + r"\s+(?P<page>\d+[A-Z]?)\b",
+        re.IGNORECASE,
+    ),
     "YLR": _year_first(_letters("YLR")),
     "MLD": _year_first(_letters("MLD")),
     "PCrLJ": _year_first(r"P\.?\s*Cr\.?\s*L\.?\s*J\.?"),
@@ -563,6 +579,11 @@ def normalise_citation(raw: str) -> str:
             court_out = court_canonical
         return f"PLD {year} {court_out} {page}"
 
+    m_clc = CITATION_PATTERNS["CLC"].search(s)
+    m_clc_rf = CITATION_PATTERNS["CLC_RF"].search(s)
+    if m_clc_rf and not (m_clc and m_clc.start() <= m_clc_rf.start()):
+        return _year_first_normalised("CLC", m_clc_rf)
+
     for reporter_key in (*_NOTES_EDITION_ORDER, *_YEAR_FIRST_ORDER):
         m = CITATION_PATTERNS[reporter_key].search(s)
         if m:
@@ -671,9 +692,12 @@ def extract_citations(text: str) -> List[Dict[str, Any]]:
                 if not re.match(r"^\d+", page):
                     continue
 
+            reporter_name = "CLC" if reporter == "CLC_RF" else reporter
+            if reporter_name == "PLC" and gd.get("series"):
+                reporter_name = "PLC(CS)"
             entry = {
                 "raw": raw.strip(),
-                "reporter": "PLC(CS)" if reporter == "PLC" and gd.get("series") else reporter,
+                "reporter": reporter_name,
                 "year": year,
                 "court": court,
                 "page": page,

@@ -70,6 +70,12 @@ from scraper.models import (
 from scraper.parsers.bench_parser import normalise_judge_name
 from scraper.extractors.deterministic import citation_referred_in_text, decision_date_from_text, referred_after_citation
 from scraper.parsers.case_metadata import judgment_caption_slice, judgment_header_slice, parse_case_metadata, parse_pls_header_court
+from scraper.parsers.own_citation import (
+    case_id_from_source,
+    choose_own_citation,
+    header_citation_strings,
+    judgment_year,
+)
 from scraper.parsers.citation_extractor import (
     canonical_court,
     canonicalise_statute_name,
@@ -259,11 +265,45 @@ def pls_own_citation(
     *,
     page_text: Optional[str] = None,
     header_court_name: Optional[str] = None,
+    case_id: Optional[str] = None,
 ) -> PlsOwnCitationResult:
     """A PakistanLawSite judgment's own citation: the grid row's, except that the grid prints PLD without its court
     ("2026 PLD 7") while PLD restarts page numbers per court, so distinct judgments collided on one key and were
     dropped as duplicates. A courtless PLD is completed only from header-block citations (before rel./ref.) that match
-    year+page and the header court; otherwise the row is quarantined as pld_court_ambiguous."""
+    year+page and the header court; otherwise the row is quarantined as pld_court_ambiguous.
+
+    When ``case_id`` is present, a citation whose year is more than one year away is not stored.
+    The header citation is used instead when that one agrees. 20009S for a 2009 citation is a PLS typo
+    and is not a mismatch.
+    """
+    result = _pls_own_citation_from_grid(
+        grid_citation,
+        page_citations,
+        page_text=page_text,
+        header_court_name=header_court_name,
+    )
+    if result.quarantine_reason or not case_id:
+        return result
+    decision = choose_own_citation(
+        metadata=result.citation,
+        header=header_citation_strings(page_text),
+        case_id=case_id,
+        fallback=result.citation,
+    )
+    if decision.review_reason:
+        return PlsOwnCitationResult(None, decision.review_reason)
+    if decision.citation:
+        return PlsOwnCitationResult(decision.citation)
+    return result
+
+
+def _pls_own_citation_from_grid(
+    grid_citation: Optional[str],
+    page_citations: List[str],
+    *,
+    page_text: Optional[str] = None,
+    header_court_name: Optional[str] = None,
+) -> PlsOwnCitationResult:
     own = normalise_citation(grid_citation) if grid_citation else None
     if not own:
         first = page_citations[0] if page_citations else None
@@ -440,23 +480,20 @@ async def promote_judgment_staging(db: AsyncSession, st: ScraperStaging, *, forc
         return "quarantined"
     cits = [normalise_citation(c) for c in (data.get("citations") or []) if c]
     cits = [c for c in dict.fromkeys(cits) if c]
-    # A judgment from a court's own website that no law report cites is an unreported judgment: it enters
-    # the corpus identified by court, case number and date (scraper/unreported.py). PakistanLawSite only
-    # publishes reported judgments, so one without a citation there is still a bad capture.
-    unreported = not cits and bool(settings.UNREPORTED_JUDGMENTS) and st.source_name != "PakistanLawSite"
-    if not cits and not unreported:
-        await _quarantine(db, st, "no citation supported by source", "judgment")
-        return "quarantined"
     full_text = strip_leading_judgment_chrome(st.raw_text or "")
     if full_text != (st.raw_text or ""):
         st.raw_text = full_text
         st.raw_text_hash = canonical_text_hash(full_text)
     if st.source_name == "PakistanLawSite":
-        # A PLS judgment page carries exactly one reporter citation: the one its grid row names, which
-        # the extractor puts first. Any other citation found in the top of the page is a case cited in
-        # the headnote ("1984 CLC 2384 rel."), not this judgment's own citation; keeping it made ~280
-        # judgments collide with the judgments those citations really belong to (2026-09-30 audit).
-        own_result = pls_own_citation(st.extracted_citation, cits, page_text=full_text)
+        # One reporter citation: the result-list citation, or the header block when that citation's
+        # year disagrees with the PLS case id. A case cited in the body is not stored as this judgment.
+        route_case = (st.route_json or {}).get("case_id") if isinstance(st.route_json, dict) else None
+        own_result = pls_own_citation(
+            st.extracted_citation,
+            cits,
+            page_text=full_text,
+            case_id=case_id_from_source(str(route_case) if route_case else None, st.source_url),
+        )
         if own_result.quarantine_reason:
             await _quarantine(
                 db,
@@ -466,7 +503,15 @@ async def promote_judgment_staging(db: AsyncSession, st: ScraperStaging, *, forc
                 {"grid_citation": st.extracted_citation, "page_citations": cits},
             )
             return "quarantined"
-        cits = [own_result.citation] if own_result.citation else cits[:1]
+        if own_result.citation:
+            cits = [own_result.citation]
+    # A judgment from a court's own website that no law report cites is an unreported judgment: it enters
+    # the corpus identified by court, case number and date (scraper/unreported.py). PakistanLawSite only
+    # publishes reported judgments, so one without a citation there is still a bad capture.
+    unreported = not cits and bool(settings.UNREPORTED_JUDGMENTS) and st.source_name != "PakistanLawSite"
+    if not cits and not unreported:
+        await _quarantine(db, st, "no citation supported by source", "judgment")
+        return "quarantined"
     text_hash = canonical_text_hash(full_text)
     if st.raw_text_hash and text_hash != st.raw_text_hash:
         await _quarantine(db, st, "full_text hash changed between staging and promotion", "judgment")
@@ -661,7 +706,7 @@ async def promote_judgment_staging(db: AsyncSession, st: ScraperStaging, *, forc
             existing.bench_size = data.get("bench_size")
             existing.bench_type = data.get("bench_type")
             existing.decision_date = decision_date
-            existing.year = data.get("year") or parts["year"] or existing.year
+            existing.year = judgment_year(canonical, data.get("year"), decision_date) or existing.year
             # An alias upgrade keeps the held reporter (YLR stays YLR on a word-form
             # row). An empty reporter can take the incoming one. The canonical above
             # is not assigned.
@@ -794,7 +839,7 @@ async def promote_judgment_staging(db: AsyncSession, st: ScraperStaging, *, forc
         bench_size=data.get("bench_size"),
         bench_type=data.get("bench_type"),
         decision_date=decision_date,
-        year=data.get("year") or parts["year"] or (decision_date.year if decision_date else None),
+        year=judgment_year(canonical, data.get("year"), decision_date),
         reporter=parts["reporter"],
         page_number=parts["page"],
         full_text=full_text,
