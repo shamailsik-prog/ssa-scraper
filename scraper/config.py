@@ -474,10 +474,25 @@ class Settings(BaseSettings):
         description=(
             "When true, a search-harvest tick claims the largest gap_size first, including done and split "
             "rows that still have a gap, and runs an open gap-0 row only after that pass and only on the "
-            "gapped-reopen cooldown. When that pass finds nothing, the tick falls back to pending "
+            "gapped-reopen cooldown. Years before the priority frontier, historical-priority rows, and rows "
+            "stamped by pls_admin requeue are outside that gap-0 window. An in_progress gap-0 row older than "
+            "the lease does not hold the window. When that pass finds nothing, the tick falls back to pending "
             "citation-only rows (split across the login slots by a stable hash) and to rows just reclaimed "
             "from a stale in_progress lease. Off keeps claim order as pending|in_progress by priority, "
             "with the same fallback. Set to 1 or true to enable."
+        ),
+    )
+    PLS_SEARCH_HARVEST_GAP0_EXEMPT_BUDGET: int = Field(
+        default=0,
+        ge=0,
+        le=10000,
+        description=(
+            "How many seed-historical or pls_admin-requeued gap-0 rows may run inside one 6h window "
+            "while GAP_FOCUS is on. 0 (the default) does not add a window cap: each slot still claims "
+            "one row per tick, so the historical backlog and a requeued row proceed at the normal pace. "
+            "A positive value pauses further exempt rows once that many claims were stamped inside the "
+            "window, including after the row is done and after its requeue flag is consumed. "
+            "Ordinary gap-0 rows keep the one-per-window rule either way."
         ),
     )
     PLS_SEARCH_HARVEST_LEASE_FACTOR: int = Field(
