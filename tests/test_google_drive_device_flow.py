@@ -142,16 +142,17 @@ def _cfg(name: str = "google_drive") -> dict:
 
 
 def test_drive_adapter_only_creates_files_and_folders():
-    """drive.file can see only files this app creates. The mirror's writes are files().create."""
+    """drive.file can see only files this app creates. Creates, and parent moves, stay on that surface."""
     import inspect
 
     from scraper.storage.adapters import GoogleDriveAdapter
 
     src = inspect.getsource(GoogleDriveAdapter)
     assert "files().create" in src
-    assert "files().update" not in src
+    assert "files().update" in src and "addParents" in src and "removeParents" in src
     assert "files().delete" not in src
     assert "permissions(" not in src
+    assert "trashed" not in src.replace("trashed = false", "")
 
 
 def test_device_start_returns_a_code_and_uses_the_server_client(client, admin_headers, monkeypatch):

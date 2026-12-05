@@ -317,6 +317,10 @@ class Settings(BaseSettings):
     )
     RECONCILE_RUN_BUDGET_SECONDS: int = Field(default=600, description="A reconcile_storage run stops checking objects after this many seconds; the next run carries on from the least recently verified.")
     RECONCILE_BATCH_SIZE: int = Field(default=2000, description="At most this many stored objects per target are checked in one reconcile_storage run.")
+    ARCHIVE_QUARANTINE_RECONCILE_APPLY: bool = Field(
+        default=False,
+        description="When false (default), quarantine reconcile only logs Drive objects that would move under _hidden/ and does not change Drive. When true, it moves them. Never deletes.",
+    )
     ARCHIVE_BATCH_BYTES: int = Field(
         default=1024**3,
         description="Batch transfer: a batched archive target (ARCHIVE_BATCH_TARGET_TYPES) receives nothing until about this many bytes of judgments are waiting for it, then takes that whole snapshot in one transfer. 0 = copy every record as it is promoted.",
