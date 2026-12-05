@@ -273,6 +273,35 @@ async def test_short_site_total_stays_open_when_the_page_is_empty(db, monkeypatc
     )
 
 
+async def test_empty_short_page_stays_put_so_the_next_tick_can_confirm_it(db, monkeypatch):
+    """An empty page that is still short of the site total is not a next page.
+
+    Advancing the cursor skips the confirming reread, so later empty responses
+    walk page numbers forever and never record the Soft-M2 site-total gap.
+    """
+    row = await _year_query(
+        db,
+        year=1961,
+        rows_seen=10,
+        rows_known=10,
+        site_total_results=50,
+        gap_size=40,
+        cursor_json={"page": 1, "row_index": 0, "next_url": "https://example.test/page-1"},
+    )
+    runner = _runner(db, monkeypatch, html="<p>nothing</p>", rows=[], total=50)
+    await runner.run_query(row, {})
+    assert row.status != "done"
+    assert (row.cursor_json or {}).get("page") == 1
+    assert "next_url" not in (row.cursor_json or {})
+    assert int(row.pages_enumerated or 0) >= 1
+
+    await runner.run_query(row, {})
+    assert row.status == "done"
+    assert row.rows_seen == 10
+    assert row.rows_known == 10
+    assert row.site_total_results == 50
+
+
 def _stuck(year, status, *, reporter="PLD", last_error=None, cursor=None, parent_id=None, **counts):
     return PlsSearchHarvestQuery(
         source_name="PakistanLawSite",

@@ -1805,10 +1805,19 @@ class SearchHarvestRunner:
                         )
                     query_row.status = "in_progress"
                     query_row.last_error = (unlinked_reason or incomplete_reason)[:1000]
-                    if site_total is not None and rows_seen < int(site_total):
+                    # An empty page is not evidence of a further page. Stay on it
+                    # and drop any stale next link so the next tick rereads it
+                    # (pages_enumerated >= page, no resume URL) and Soft-M2 can
+                    # confirm the list ended. Advancing here makes pages_done <
+                    # page_idx, so confirmed_last stays false and empty responses
+                    # walk page numbers until the budget is spent.
+                    empty_short = len(rows) == 0 and site_total is not None and int(rows_seen) < int(site_total)
+                    if site_total is not None and int(rows_seen) < int(site_total) and not empty_short:
                         cursor["page"] = page_idx + 1
                     else:
                         cursor["page"] = page_idx
+                    if empty_short or failure_page:
+                        cursor.pop("next_url", None)
                     cursor["row_index"] = 0
                     query_row.cursor_json = dict(cursor)
                 self._hold_unresolved_linked_gap(
