@@ -274,6 +274,56 @@ def children_all_finished(statuses: Iterable[str]) -> bool:
     return bool(found) and all(status in _FINISHED_CHILD_STATUSES for status in found)
 
 
+_NARROWING_QUERY_KEYS = frozenset({
+    "month",
+    "court",
+    "bench",
+    "party_initial",
+    "category",
+    "keyword",
+    "judge",
+    "party",
+    "statute",
+    "section",
+    "citation",
+    "page_from",
+    "page_to",
+})
+
+
+def is_base_reporter_year_query(query: Optional[Dict[str, Any]]) -> bool:
+    """True for a reporter-year search with no court, month, keyword, or other slice.
+
+    A year-wide citation count covers this query. It does not cover a child that
+    was split by court or keyword: those rows are only a slice of the year.
+    """
+    body = query or {}
+    if not str(body.get("reporter") or "").strip():
+        return False
+    if body.get("year") in (None, ""):
+        return False
+    for key in _NARROWING_QUERY_KEYS:
+        value = body.get(key)
+        if value not in (None, "", []):
+            return False
+    return True
+
+
+def parent_walk_cursor_state(cursor: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Walk flags that must survive a page-cursor rebuild.
+
+    The next-page cursor is rebuilt from gap diagnostics. Dropping the walk flag
+    there makes page 2 count known rows again and skip the short-walk stop.
+    """
+    body = dict(cursor or {})
+    kept: Dict[str, Any] = {}
+    if body.get(PARENT_WALK_CURSOR_KEY):
+        kept[PARENT_WALK_CURSOR_KEY] = True
+    if body.get(PARENT_WALK_DONE_CURSOR_KEY):
+        kept[PARENT_WALK_DONE_CURSOR_KEY] = True
+    return kept
+
+
 def attempts_exhausted_error(last_error: Optional[str]) -> bool:
     """A failed row the lease reclaim or the cap path already gave up on.
 

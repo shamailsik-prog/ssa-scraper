@@ -822,3 +822,131 @@ async def test_ensure_seeds_historical_years_while_the_current_band_is_pending(d
 
 def test_seed_historical_cli_dry_run_on_an_empty_ledger():
     assert harvest.cli_seed_historical([]) == 0
+
+
+async def test_parent_walk_keeps_its_flag_and_counts_across_pages(db, monkeypatch):
+    parent = await _year_query(
+        db,
+        year=2018,
+        status="in_progress",
+        rows_seen=10,
+        rows_known=10,
+        site_total_results=50,
+        gap_size=40,
+        pages_enumerated=0,
+        cursor_json={"page": 1, "row_index": 0, "harvest_parent_walk": True},
+    )
+    child = _keyword_child(parent, "a", "done")
+    db.add(child)
+    await db.commit()
+    runner = _runner(
+        db,
+        monkeypatch,
+        html="<p>known</p>",
+        rows=[{"citation": "2018 PLD 1", "detail_url": "https://example.test/?CaseName=2018L1"}],
+        total=50,
+    )
+    calls = {"n": 0}
+
+    async def extract_result_rows(self, *, html, search_map, base_url):
+        calls["n"] += 1
+        nxt = "https://example.test/page-2" if calls["n"] == 1 else None
+        row = {"citation": f"2018 PLD {calls['n']}", "detail_url": f"https://example.test/?CaseName=2018L{calls['n']}"}
+        return SimpleNamespace(data={"result_rows": [row], "next_page": nxt, "total_results_if_shown": 50})
+
+    monkeypatch.setattr("scraper.extractors.hybrid_extractor.HybridExtractor.extract_result_rows", extract_result_rows)
+
+    async def _known(_db, keys):
+        return set(keys)
+
+    monkeypatch.setattr(harvest, "load_known_citation_keys", _known)
+    await runner.run_query(parent, {})
+    assert calls["n"] == 2
+    assert parent.rows_seen == 10
+    assert parent.rows_known == 10
+    assert parent.status == "split"
+    assert parent.cursor_json.get("harvest_parent_walk_done") is True
+    assert "harvest_parent_walk" not in parent.cursor_json
+
+
+async def test_requeue_does_not_close_a_filtered_parent_from_the_year_wide_count(db):
+    parent = _stuck(
+        2025,
+        "split",
+        reporter="SCMR",
+        site_total=1,
+        rows_seen=0,
+        rows_known=0,
+        gap_size=80,
+        pages=1,
+    )
+    parent.query_json = {"reporter": "SCMR", "year": 2025, "court": "Lahore"}
+    parent.query_key = "search:reporter=SCMR|year=2025|court=Lahore"
+    db.add(parent)
+    await db.flush()
+    child = _keyword_child(parent, "a", "done")
+    db.add(child)
+    judgment, primary = _judgment_with_citation(citation="2025 SCMR 40", reporter="SCMR", year=2025, primary=True)
+    db.add_all([judgment, primary])
+    await db.commit()
+
+    applied = await harvest.requeue_reporter_year_queries(
+        db, statuses="split", years="2017-2026", dry_run=False
+    )
+    await db.commit()
+    assert applied["parents_closed"] == 0
+    assert applied["parent_walks"] == 1
+    assert parent.status == "pending"
+    assert parent.rows_seen == 0
+    assert parent.rows_known == 0
+    assert parent.site_total_results == 1
+    assert parent.cursor_json.get("harvest_parent_walk") is True
+
+
+async def test_automatic_progress_reaches_a_finished_parent_behind_kept_splits(db):
+    kept = []
+    for index in range(20):
+        parent = _stuck(
+            2000 + index,
+            "split",
+            reporter="PLD",
+            site_total=10,
+            rows_seen=0,
+            rows_known=0,
+            gap_size=10,
+            last_error=f"kept-{index}",
+        )
+        kept.append(parent)
+    db.add_all(kept)
+    await db.flush()
+    children = []
+    for parent in kept:
+        child = _keyword_child(parent, "a", "failed")
+        child.last_error = "still open"
+        children.append(child)
+    target = _stuck(
+        2025,
+        "split",
+        reporter="SCMR",
+        site_total=1,
+        rows_seen=0,
+        rows_known=0,
+        gap_size=263,
+        pages=2,
+    )
+    db.add(target)
+    await db.flush()
+    children.append(_keyword_child(target, "a", "done"))
+    db.add_all(children)
+    judgment, primary = _judgment_with_citation(citation="2025 SCMR 77", reporter="SCMR", year=2025, primary=True)
+    db.add_all([judgment, primary])
+    await db.commit()
+
+    result = await harvest.progress_finished_split_parents(db, dry_run=False, limit=1)
+    await db.commit()
+    assert result["parents_closed"] == 1
+    assert target.status == "done"
+    assert target.rows_seen == target.rows_known
+    assert target.rows_seen >= target.site_total_results
+    for parent in kept:
+        assert parent.status == "split"

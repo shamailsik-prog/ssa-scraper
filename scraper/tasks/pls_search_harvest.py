@@ -84,6 +84,8 @@ from scraper.pls_search_harvest_core import (
     PARENT_WALK_CURSOR_KEY,
     PARENT_WALK_DONE_CURSOR_KEY,
     normalise_reporter,
+    is_base_reporter_year_query,
+    parent_walk_cursor_state,
     DEFAULT_REPORTER_EARLIEST_YEAR,
     make_query_key,
     normalize_query_json,
@@ -1938,7 +1940,13 @@ class SearchHarvestRunner:
                 )
                 break
             page_idx += 1
-            cursor = {"page": page_idx, "row_index": 0, "next_url": nxt, **gap_diagnostics_slice(cursor)}
+            cursor = {
+                "page": page_idx,
+                "row_index": 0,
+                "next_url": nxt,
+                **gap_diagnostics_slice(cursor),
+                **parent_walk_cursor_state(cursor),
+            }
             query_row.cursor_json = dict(cursor)
             if repeat_pages >= 2:
                 # Two pages in a row brought nothing new: the next link leads back over pages already read. Stop
@@ -2548,7 +2556,8 @@ async def _apply_finished_split_parent(
     Returns ``closed``, ``walk``, or ``kept``. ``kept`` means a child is still
     open, or an automatic pass already walked this parent and the corpus still
     does not cover site_total. ``force`` is the operator requeue: it arms another
-    walk even after ``harvest_parent_walk_done``.
+    walk even after ``harvest_parent_walk_done``. The citation close applies
+    only to an unfiltered reporter-year parent. A court or keyword parent is walked.
     """
     if not children_all_finished(kid.status for kid in kids):
         return "kept"
@@ -2567,7 +2576,14 @@ async def _apply_finished_split_parent(
     year = _query_year(parent.query_json)
     reporter = str((parent.query_json or {}).get("reporter") or "")
     covered = 0
-    if year is not None and reporter and site_total is not None:
+    # Year-wide primary citations cover an unfiltered reporter-year parent.
+    # A court, month, or keyword parent is only a slice of that year.
+    if (
+        year is not None
+        and reporter
+        and site_total is not None
+        and is_base_reporter_year_query(parent.query_json)
+    ):
         covered = await count_primary_pls_citations(db, reporter=reporter, year=year)
         if covered >= int(site_total):
             if not dry_run:
@@ -2616,8 +2632,9 @@ async def requeue_reporter_year_queries(
     split on) is queued as one direct parent walk so the next tick fetches before
     it can fail again. A split parent keeps every child. Children that are failed,
     paused, or in progress are queued again. When every child is done or skipped
-    and the parent still has a gap, the parent is marked done only if the distinct
-    primary PakistanLawSite citations for that reporter and year cover site_total.
+    and the parent still has a gap, an unfiltered reporter-year parent is marked
+    done only if the distinct primary PakistanLawSite citations for that reporter
+    and year cover site_total. A court, month, or keyword parent is walked instead.
     Otherwise one direct walk of the parent is queued. A split parent with no
     children is returned to pending so the next tick can split it. A done mark
     still requires the fetched count to reconcile with the known count. Running
@@ -2777,35 +2794,45 @@ async def progress_finished_split_parents(
     count covers site_total.
     """
     reporter_text = PlsSearchHarvestQuery.query_json["reporter"].astext
-    stmt = select(PlsSearchHarvestQuery).where(
-        PlsSearchHarvestQuery.source_name == SOURCE_NAME,
-        PlsSearchHarvestQuery.status == "split",
-        reporter_text.is_not(None),
-        reporter_text != "",
+    stmt = (
+        select(PlsSearchHarvestQuery)
+        .where(
+            PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+            PlsSearchHarvestQuery.status == "split",
+            reporter_text.is_not(None),
+            reporter_text != "",
+        )
+        .order_by(PlsSearchHarvestQuery.id)
     )
     if slot in SEARCH_HARVEST_SLOTS:
         stmt = stmt.where(_share_filter(int(slot)))
-    parents = (await db.execute(stmt.limit(20))).scalars().all()
     closed = 0
     walks = 0
-    for parent in parents:
-        if closed + walks >= limit:
+    last_id = None
+    while closed + walks < limit:
+        page = stmt if last_id is None else stmt.where(PlsSearchHarvestQuery.id > last_id)
+        parents = (await db.execute(page.limit(50))).scalars().all()
+        if not parents:
             break
-        kids = (
-            await db.execute(
-                select(PlsSearchHarvestQuery).where(
-                    PlsSearchHarvestQuery.source_name == SOURCE_NAME,
-                    PlsSearchHarvestQuery.parent_id == parent.id,
+        last_id = parents[-1].id
+        for parent in parents:
+            if closed + walks >= limit:
+                break
+            kids = (
+                await db.execute(
+                    select(PlsSearchHarvestQuery).where(
+                        PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+                        PlsSearchHarvestQuery.parent_id == parent.id,
+                    )
                 )
-            )
-        ).scalars().all()
-        if not kids:
-            continue
-        action = await _apply_finished_split_parent(db, parent, kids, dry_run=dry_run, force=False)
-        if action == "closed":
-            closed += 1
-        elif action == "walk":
-            walks += 1
+            ).scalars().all()
+            if not kids:
+                continue
+            action = await _apply_finished_split_parent(db, parent, kids, dry_run=dry_run, force=False)
+            if action == "closed":
+                closed += 1
+            elif action == "walk":
+                walks += 1
     if not dry_run and (closed or walks):
         await db.flush()
     return {"parents_closed": closed, "parent_walks": walks}
