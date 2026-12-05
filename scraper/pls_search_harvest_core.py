@@ -104,7 +104,10 @@ def years_for_plan(earliest_year: int, current_year: int) -> List[int]:
 # PCrLJ's first printed volume is 1968. PLC's first volumes are the mid-1970s.
 # PLC (C.S.) is in print by 1990 (a stored citation is 1990 PLC (CS) 733); 1980
 # is a decade earlier so a late guess cannot skip the 1980s. MLD (Monthly Law
-# Digest) starts in 1981. PLJ starts in 1973. A reporter that is not listed
+# Digest) starts in 1981. PLJ starts in 1973. YLR (1999), CLD (2002), PTD
+# (1959), GBLR (2010), NLR (1981) and KLR (1982) are the first volumes in the
+# Bluebook Pakistan table and the Lahore High Court library catalogue; seeding
+# those from 1947 queued a page of empty years. A reporter that is not listed
 # uses DEFAULT_REPORTER_EARLIEST_YEAR (1947) unless PLS_REPORTER_EARLIEST_YEARS
 # or the search map's limits.reporter_earliest_years overrides it.
 REPORTER_EARLIEST_YEARS = {
@@ -116,6 +119,14 @@ REPORTER_EARLIEST_YEARS = {
     "PLC(CS)": 1980,
     "MLD": 1981,
     "PLJ": 1973,
+    # First volumes from the Bluebook Pakistan table (T2) and the LHC library
+    # catalogue. Seeding these from 1947 queued a page of empty years each.
+    "YLR": 1999,
+    "CLD": 2002,
+    "PTD": 1959,
+    "GBLR": 2010,
+    "NLR": 1981,
+    "KLR": 1982,
 }
 DEFAULT_REPORTER_EARLIEST_YEAR = 1947
 # Years before this stay behind the 1990-current band. Production's
@@ -133,6 +144,12 @@ _ZERO_RESULT_PAGE_RE = re.compile(
     re.IGNORECASE,
 )
 _REQUEUE_STATUSES = frozenset({"failed", "paused", "pending", "split"})
+PARENT_WALK_CURSOR_KEY = "harvest_parent_walk"
+PARENT_WALK_DONE_CURSOR_KEY = "harvest_parent_walk_done"
+# A split parent's children are finished when every one of these statuses is set.
+# failed and pending are not finished: those children still have work.
+_FINISHED_CHILD_STATUSES = frozenset({"done", "done_unlinked", "skipped"})
+_EXHAUSTED_ERROR_RE = re.compile(r"exhausted", re.I)
 
 
 def _reporter_year_key(reporter: Any) -> str:
@@ -245,6 +262,77 @@ def is_paused_harvest_error(last_error: Optional[str]) -> bool:
     if not last_error:
         return False
     return bool(_PAUSE_ERROR_RE.search(str(last_error)))
+
+
+def children_all_finished(statuses: Iterable[str]) -> bool:
+    """True when there is at least one child and every child is done or skipped.
+
+    A failed or pending child is not finished. The parent stays split and that
+    child is requeued, which is the case a mixed split already handled.
+    """
+    found = [str(status or "").strip().lower() for status in statuses]
+    return bool(found) and all(status in _FINISHED_CHILD_STATUSES for status in found)
+
+
+_NARROWING_QUERY_KEYS = frozenset({
+    "month",
+    "court",
+    "bench",
+    "party_initial",
+    "category",
+    "keyword",
+    "judge",
+    "party",
+    "statute",
+    "section",
+    "citation",
+    "page_from",
+    "page_to",
+})
+
+
+def is_base_reporter_year_query(query: Optional[Dict[str, Any]]) -> bool:
+    """True for a reporter-year search with no court, month, keyword, or other slice.
+
+    A year-wide citation count covers this query. It does not cover a child that
+    was split by court or keyword: those rows are only a slice of the year.
+    """
+    body = query or {}
+    if not str(body.get("reporter") or "").strip():
+        return False
+    if body.get("year") in (None, ""):
+        return False
+    for key in _NARROWING_QUERY_KEYS:
+        value = body.get(key)
+        if value not in (None, "", []):
+            return False
+    return True
+
+
+def parent_walk_cursor_state(cursor: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Walk flags that must survive a page-cursor rebuild.
+
+    The next-page cursor is rebuilt from gap diagnostics. Dropping the walk flag
+    there makes page 2 count known rows again and skip the short-walk stop.
+    """
+    body = dict(cursor or {})
+    kept: Dict[str, Any] = {}
+    if body.get(PARENT_WALK_CURSOR_KEY):
+        kept[PARENT_WALK_CURSOR_KEY] = True
+    if body.get(PARENT_WALK_DONE_CURSOR_KEY):
+        kept[PARENT_WALK_DONE_CURSOR_KEY] = True
+    return kept
+
+
+def attempts_exhausted_error(last_error: Optional[str]) -> bool:
+    """A failed row the lease reclaim or the cap path already gave up on.
+
+    'harvest attempts exhausted after stale in_progress lease' and
+    'capped at N results and no narrower dimension left to split on (exhausted)'
+    both match. Flipping those rows to pending without a parent walk puts them
+    straight back on the same exhausted path.
+    """
+    return bool(_EXHAUSTED_ERROR_RE.search(last_error or ""))
 
 
 def parse_requeue_statuses(text: str) -> Set[str]:

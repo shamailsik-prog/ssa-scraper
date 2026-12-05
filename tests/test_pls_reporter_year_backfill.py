@@ -40,9 +40,13 @@ def test_known_reporters_start_at_the_pls_floor_and_unknown_reporters_at_1947():
     assert reporter_start_year("PLC_CS") == 1980
     assert reporter_start_year("MLD") == 1981
     assert reporter_start_year("PLJ") == 1973
-    assert reporter_start_year("GBLR") == 1947
-    assert reporter_start_year("YLR") == 1947
-    assert reporter_start_year("PTD", default=1947) == 1947
+    assert reporter_start_year("GBLR") == 2010
+    assert reporter_start_year("YLR") == 1999
+    assert reporter_start_year("CLD") == 2002
+    assert reporter_start_year("PTD") == 1959
+    assert reporter_start_year("NLR") == 1981
+    assert reporter_start_year("KLR") == 1982
+    assert reporter_start_year("NOTAREPORTER", default=1947) == 1947
     assert reporter_start_year("PTD", overrides={"PTD": 1952}) == 1952
     assert reporter_start_year(
         "CLC",
@@ -117,7 +121,8 @@ async def test_seed_inserts_pre_1990_years_behind_the_current_band(db, monkeypat
     assert min(by_reporter["PLD"]) == 1947
     assert min(by_reporter["SCMR"]) == 1968
     assert min(by_reporter["CLC"]) == 1979
-    assert min(by_reporter["GBLR"]) == 1947
+    assert min(by_reporter["GBLR"]) == 2010
+    assert 1989 not in by_reporter["GBLR"]
     assert 1989 in by_reporter["PLD"]
     assert 1990 in by_reporter["PLD"]
     current = datetime.now(timezone.utc).year
@@ -370,9 +375,13 @@ async def test_requeue_failed_and_paused_is_idempotent_and_keeps_counts(db, monk
     assert failed.status != "done"
     assert "harvest_retry_after" not in (failed.cursor_json or {})
     assert "harvest_attempts" not in (failed.cursor_json or {})
+    assert failed.cursor_json.get("harvest_parent_walk") is True
+    assert failed.cursor_json.get("page") == 1
     assert paused.status == "pending"
     assert paused.last_error is None
     assert paused.rows_seen == 20
+    assert "harvest_parent_walk" not in (paused.cursor_json or {})
+    assert paused.cursor_json.get("page") == 3
     assert clean_pending.status == "pending"
     assert clean_pending.last_error is None
     assert outside.status == "failed"
@@ -500,3 +509,444 @@ async def test_requeue_dry_run_does_not_write(db):
 
 def test_requeue_cli_dry_run_on_an_empty_ledger():
     assert harvest.cli_requeue(["--status", "failed,paused", "--years", "2017-2026"]) == 0
+
+
+def _judgment_with_citation(*, citation: str, reporter: str, year: int, primary: bool, source: str = "PakistanLawSite"):
+    from scraper.models import Citation, Judgment
+
+    judgment = Judgment(
+        canonical_citation=citation,
+        full_text=f"text of {citation}",
+        full_text_hash=f"hash-{citation}-{primary}",
+        source_name=source,
+        access_method="login_session",
+        year=year,
+        reporter=reporter,
+    )
+    row = Citation(
+        citation_string=citation,
+        reporter=reporter,
+        year=year,
+        is_primary=primary,
+        judgment=judgment,
+    )
+    return judgment, row
+
+
+def _keyword_child(parent, letter, status):
+    child = _stuck(
+        int(parent.query_json["year"]),
+        status,
+        reporter=parent.query_json["reporter"],
+        parent_id=parent.id,
+        rows_seen=5,
+        rows_known=5,
+        site_total=5,
+        gap_size=0,
+    )
+    child.query_json = {"reporter": parent.query_json["reporter"], "year": int(parent.query_json["year"]), "keyword": letter}
+    child.query_key = f"search:reporter={parent.query_json['reporter']}|year={parent.query_json['year']}|keyword={letter}"
+    return child
+
+
+async def test_requeue_closes_a_split_parent_when_primary_citations_cover_site_total(db):
+    parent = _stuck(
+        2025,
+        "split",
+        reporter="SCMR",
+        site_total=2,
+        rows_seen=0,
+        rows_known=0,
+        gap_size=263,
+        pages=4,
+    )
+    db.add(parent)
+    await db.flush()
+    kids = [_keyword_child(parent, "a", "done"), _keyword_child(parent, "b", "done")]
+    db.add_all(kids)
+    first, primary = _judgment_with_citation(citation="2025 SCMR 1", reporter="S.C.M.R.", year=2025, primary=True)
+    second, also = _judgment_with_citation(citation="2025 SCMR 2", reporter="SCMR", year=2025, primary=True)
+    mentioned, aside = _judgment_with_citation(
+        citation="2025 SCMR 9", reporter="SCMR", year=2025, primary=False
+    )
+    other_source, foreign = _judgment_with_citation(
+        citation="2025 SCMR 10", reporter="SCMR", year=2025, primary=True, source="PakistanCode"
+    )
+    db.add_all([first, primary, second, also, mentioned, aside, other_source, foreign])
+    await db.commit()
+    child_ids = [kid.id for kid in kids]
+
+    preview = await harvest.requeue_reporter_year_queries(
+        db, statuses="split", years="2017-2026", dry_run=True
+    )
+    assert preview["parents_closed"] == 1
+    assert preview["parent_walks"] == 0
+    assert parent.status == "split"
+
+    applied = await harvest.requeue_reporter_year_queries(
+        db, statuses="split", years="2017-2026", dry_run=False
+    )
+    await db.commit()
+    assert applied["parents_closed"] == 1
+    assert parent.status == "done"
+    assert parent.gap_size == 0
+    assert parent.last_error is None
+    assert parent.rows_seen == parent.rows_known
+    assert parent.rows_seen >= parent.site_total_results
+    assert counts_reconcile_for_done(
+        site_total=parent.site_total_results,
+        rows_seen=parent.rows_seen,
+        rows_known=parent.rows_known,
+    )
+    remaining = (
+        await db.execute(
+            select(func.count()).select_from(PlsSearchHarvestQuery).where(PlsSearchHarvestQuery.id.in_(child_ids))
+        )
+    ).scalar()
+    assert int(remaining or 0) == 2
+    again = await harvest.requeue_reporter_year_queries(
+        db, statuses="split", years="2017-2026", dry_run=False
+    )
+    assert again["parents_closed"] == 0
+    assert again["parent_walks"] == 0
+
+
+async def test_requeue_walks_a_split_parent_when_primary_citations_are_short(db):
+    parent = _stuck(
+        2017,
+        "split",
+        reporter="PLD",
+        site_total=82,
+        rows_seen=40,
+        rows_known=40,
+        gap_size=82,
+        pages=3,
+        cursor={"page": 4, "row_index": 2, "next_url": "https://example.test/page"},
+    )
+    db.add(parent)
+    await db.flush()
+    done_child = _keyword_child(parent, "a", "done")
+    skipped_child = _keyword_child(parent, "b", "skipped")
+    db.add_all([done_child, skipped_child])
+    judgment, primary = _judgment_with_citation(citation="2017 PLD 1", reporter="PLD", year=2017, primary=True)
+    _parallel_judgment, parallel = _judgment_with_citation(
+        citation="2017 PLD 2", reporter="PLD", year=2017, primary=False
+    )
+    db.add_all([judgment, primary, _parallel_judgment, parallel])
+    await db.commit()
+
+    preview = await harvest.requeue_reporter_year_queries(
+        db, statuses="failed,paused,split", years="2017-2026", dry_run=True
+    )
+    assert preview["dry_run"] is True
+    assert preview["parent_walks"] == 1
+    assert preview["parents_closed"] == 0
+    assert parent.status == "split"
+    assert parent.rows_seen == 40
+
+    applied = await harvest.requeue_reporter_year_queries(
+        db, statuses="failed,paused,split", years="2017-2026", dry_run=False
+    )
+    await db.commit()
+    assert applied["parent_walks"] == 1
+    assert parent.status == "pending"
+    assert parent.status != "done"
+    assert parent.rows_seen == 40
+    assert parent.rows_known == 40
+    assert parent.site_total_results == 82
+    assert parent.gap_size == 82
+    assert parent.cursor_json.get("harvest_parent_walk") is True
+    assert parent.cursor_json.get("page") == 1
+    assert "next_url" not in parent.cursor_json
+    assert done_child.status == "done"
+    assert skipped_child.status == "skipped"
+    assert not counts_reconcile_for_done(
+        site_total=parent.site_total_results,
+        rows_seen=parent.rows_seen,
+        rows_known=parent.rows_known,
+    )
+    again = await harvest.requeue_reporter_year_queries(
+        db, statuses="failed,paused,split", years="2017-2026", dry_run=False
+    )
+    assert again["parent_walks"] == 0
+    assert parent.cursor_json.get("harvest_parent_walk") is True
+
+
+async def test_requeue_includes_an_attempts_exhausted_failure_like_cld_2025(db):
+    row = _stuck(
+        2025,
+        "failed",
+        reporter="CLD",
+        last_error="harvest attempts exhausted after stale in_progress lease; pagination interrupted",
+        rows_seen=12,
+        rows_known=4,
+        site_total=40,
+        gap_size=36,
+        cursor={"page": 2, "harvest_attempts": 5, "harvest_retry_after": "2999-01-01T00:00:00+00:00"},
+    )
+    db.add(row)
+    await db.commit()
+    result = await harvest.requeue_reporter_year_queries(
+        db, statuses="failed,paused", years="2017-2026", dry_run=False
+    )
+    await db.commit()
+    assert result["requeued"] == 1
+    assert row.status == "pending"
+    assert row.rows_seen == 12
+    assert row.rows_known == 4
+    assert row.cursor_json.get("harvest_parent_walk") is True
+    assert "harvest_attempts" not in row.cursor_json
+    assert row.status != "done"
+
+
+async def test_parent_walk_does_not_mark_done_or_recount_known_rows(db, monkeypatch):
+    parent = await _year_query(
+        db,
+        year=2017,
+        status="in_progress",
+        rows_seen=10,
+        rows_known=10,
+        site_total_results=50,
+        gap_size=40,
+        pages_enumerated=0,
+        cursor_json={"page": 1, "row_index": 0, "harvest_parent_walk": True},
+    )
+    child = _keyword_child(parent, "a", "done")
+    db.add(child)
+    await db.commit()
+    runner = _runner(
+        db,
+        monkeypatch,
+        html="<p>one known row</p>",
+        rows=[{"citation": "2017 PLD 1", "detail_url": "https://example.test/?CaseName=2017L1"}],
+        total=50,
+    )
+
+    async def _known(_db, keys):
+        return set(keys)
+
+    monkeypatch.setattr(harvest, "load_known_citation_keys", _known)
+    await runner.run_query(parent, {})
+    assert parent.status == "split"
+    assert parent.status != "done"
+    assert parent.rows_seen == 10
+    assert parent.rows_known == 10
+    assert parent.site_total_results == 50
+    assert parent.cursor_json.get("harvest_parent_walk_done") is True
+    assert "harvest_parent_walk" not in parent.cursor_json
+    assert child.status == "done"
+
+
+async def test_seed_historical_inserts_only_pre_frontier_years_and_is_idempotent(db, monkeypatch):
+    monkeypatch.setattr(settings, "PLS_SUBSCRIBED_REPORTERS", "PLD,YLR,CLD,PTD,GBLR")
+    monkeypatch.setattr(settings, "PLS_EARLIEST_YEAR", 1990)
+    monkeypatch.setattr(settings, "PLS_REPORTER_EARLIEST_YEARS", "")
+    monkeypatch.setattr(settings, "PLS_REPORTER_EARLIEST_YEAR_DEFAULT", 1947)
+
+    async def _no_map(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(harvest, "active_map", _no_map)
+    current = PlsSearchHarvestQuery(
+        source_name="PakistanLawSite",
+        query_key="search:reporter=PLD|year=2024",
+        query_json={"reporter": "PLD", "year": 2024},
+        status="pending",
+        priority=100,
+    )
+    db.add(current)
+    await db.commit()
+
+    preview = await harvest.seed_historical_reporter_years(db, dry_run=True)
+    assert preview["historical_only"] is True
+    assert preview["frontier"] == 1990
+    assert int(preview["would_insert"]) > 0
+    stored = (await db.execute(select(func.count()).select_from(PlsSearchHarvestQuery))).scalar()
+    assert int(stored or 0) == 1
+
+    first = await harvest.seed_historical_reporter_years(db, dry_run=False)
+    await db.commit()
+    rows = (await db.execute(select(PlsSearchHarvestQuery))).scalars().all()
+    by_reporter: dict[str, list[int]] = {}
+    for row in rows:
+        by_reporter.setdefault(row.query_json["reporter"], []).append(int(row.query_json["year"]))
+    assert min(by_reporter["PLD"]) == 1947
+    assert 1989 in by_reporter["PLD"]
+    assert 1990 not in by_reporter["PLD"]
+    assert 2024 in by_reporter["PLD"]
+    assert "YLR" not in by_reporter
+    assert "CLD" not in by_reporter
+    assert "GBLR" not in by_reporter
+    assert min(by_reporter["PTD"]) == 1959
+    assert 1947 not in by_reporter["PTD"]
+    assert all(year < 1990 for year in by_reporter["PTD"])
+    pld = {int(row.query_json["year"]): row.priority for row in rows if row.query_json["reporter"] == "PLD"}
+    assert pld[1989] > 100
+    assert int(first["inserted"]) == int(preview["would_insert"])
+    second = await harvest.seed_historical_reporter_years(db, dry_run=False)
+    assert int(second["inserted"]) == 0
+
+
+async def test_ensure_seeds_historical_years_while_the_current_band_is_pending(db, monkeypatch):
+    monkeypatch.setattr(settings, "PLS_SUBSCRIBED_REPORTERS", "PLD")
+    monkeypatch.setattr(settings, "PLS_EARLIEST_YEAR", 1990)
+    monkeypatch.setattr(settings, "PLS_REPORTER_EARLIEST_YEARS", "")
+    monkeypatch.setattr(settings, "PLS_SEARCH_HARVEST_SLOT1_REPORTERS", "PLD")
+
+    async def _no_map(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(harvest, "active_map", _no_map)
+    current = PlsSearchHarvestQuery(
+        source_name="PakistanLawSite",
+        query_key="search:reporter=PLD|year=2017",
+        query_json={"reporter": "PLD", "year": 2017},
+        status="pending",
+        priority=100,
+    )
+    db.add(current)
+    await db.commit()
+    opened = await harvest.ensure_search_harvest_frontier(db, reporter_shard=0)
+    await db.commit()
+    historical = (
+        await db.execute(
+            select(PlsSearchHarvestQuery).where(PlsSearchHarvestQuery.query_key == "search:reporter=PLD|year=1947")
+        )
+    ).scalars().first()
+    assert historical is not None
+    assert historical.status == "pending"
+    assert historical.priority > current.priority
+    assert int(opened["inserted"]) > 0
+    assert current.status == "pending"
+
+
+def test_seed_historical_cli_dry_run_on_an_empty_ledger():
+    assert harvest.cli_seed_historical([]) == 0
+
+
+async def test_parent_walk_keeps_its_flag_and_counts_across_pages(db, monkeypatch):
+    parent = await _year_query(
+        db,
+        year=2018,
+        status="in_progress",
+        rows_seen=10,
+        rows_known=10,
+        site_total_results=50,
+        gap_size=40,
+        pages_enumerated=0,
+        cursor_json={"page": 1, "row_index": 0, "harvest_parent_walk": True},
+    )
+    child = _keyword_child(parent, "a", "done")
+    db.add(child)
+    await db.commit()
+    runner = _runner(
+        db,
+        monkeypatch,
+        html="<p>known</p>",
+        rows=[{"citation": "2018 PLD 1", "detail_url": "https://example.test/?CaseName=2018L1"}],
+        total=50,
+    )
+    calls = {"n": 0}
+
+    async def extract_result_rows(self, *, html, search_map, base_url):
+        calls["n"] += 1
+        nxt = "https://example.test/page-2" if calls["n"] == 1 else None
+        row = {"citation": f"2018 PLD {calls['n']}", "detail_url": f"https://example.test/?CaseName=2018L{calls['n']}"}
+        return SimpleNamespace(data={"result_rows": [row], "next_page": nxt, "total_results_if_shown": 50})
+
+    monkeypatch.setattr("scraper.extractors.hybrid_extractor.HybridExtractor.extract_result_rows", extract_result_rows)
+
+    async def _known(_db, keys):
+        return set(keys)
+
+    monkeypatch.setattr(harvest, "load_known_citation_keys", _known)
+    await runner.run_query(parent, {})
+    assert calls["n"] == 2
+    assert parent.rows_seen == 10
+    assert parent.rows_known == 10
+    assert parent.status == "split"
+    assert parent.cursor_json.get("harvest_parent_walk_done") is True
+    assert "harvest_parent_walk" not in parent.cursor_json
+
+
+async def test_requeue_does_not_close_a_filtered_parent_from_the_year_wide_count(db):
+    parent = _stuck(
+        2025,
+        "split",
+        reporter="SCMR",
+        site_total=1,
+        rows_seen=0,
+        rows_known=0,
+        gap_size=80,
+        pages=1,
+    )
+    parent.query_json = {"reporter": "SCMR", "year": 2025, "court": "Lahore"}
+    parent.query_key = "search:reporter=SCMR|year=2025|court=Lahore"
+    db.add(parent)
+    await db.flush()
+    child = _keyword_child(parent, "a", "done")
+    db.add(child)
+    judgment, primary = _judgment_with_citation(citation="2025 SCMR 40", reporter="SCMR", year=2025, primary=True)
+    db.add_all([judgment, primary])
+    await db.commit()
+
+    applied = await harvest.requeue_reporter_year_queries(
+        db, statuses="split", years="2017-2026", dry_run=False
+    )
+    await db.commit()
+    assert applied["parents_closed"] == 0
+    assert applied["parent_walks"] == 1
+    assert parent.status == "pending"
+    assert parent.rows_seen == 0
+    assert parent.rows_known == 0
+    assert parent.site_total_results == 1
+    assert parent.cursor_json.get("harvest_parent_walk") is True
+
+
+async def test_automatic_progress_reaches_a_finished_parent_behind_kept_splits(db):
+    kept = []
+    for index in range(20):
+        parent = _stuck(
+            2000 + index,
+            "split",
+            reporter="PLD",
+            site_total=10,
+            rows_seen=0,
+            rows_known=0,
+            gap_size=10,
+            last_error=f"kept-{index}",
+        )
+        kept.append(parent)
+    db.add_all(kept)
+    await db.flush()
+    children = []
+    for parent in kept:
+        child = _keyword_child(parent, "a", "failed")
+        child.last_error = "still open"
+        children.append(child)
+    target = _stuck(
+        2025,
+        "split",
+        reporter="SCMR",
+        site_total=1,
+        rows_seen=0,
+        rows_known=0,
+        gap_size=263,
+        pages=2,
+    )
+    db.add(target)
+    await db.flush()
+    children.append(_keyword_child(target, "a", "done"))
+    db.add_all(children)
+    judgment, primary = _judgment_with_citation(citation="2025 SCMR 77", reporter="SCMR", year=2025, primary=True)
+    db.add_all([judgment, primary])
+    await db.commit()
+
+    result = await harvest.progress_finished_split_parents(db, dry_run=False, limit=1)
+    await db.commit()
+    assert result["parents_closed"] == 1
+    assert target.status == "done"
+    assert target.rows_seen == target.rows_known
+    assert target.rows_seen >= target.site_total_results
+    for parent in kept:
+        assert parent.status == "split"
