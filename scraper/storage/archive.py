@@ -12,6 +12,9 @@ Archive mirror and reconcile_storage (Section 9 / 9A; Amendment §12, §19).
       _index/judgments-YYYYMMDD-HHMMSS.csv, _index/statutes-YYYYMMDD-HHMMSS.csv
 * Write-once: an object key is written at most once per target; a different hash at the same
   key is a MISMATCH, never an overwrite.
+* Quarantined statutes and judgments (document_quarantine) are not uploaded. A reconcile step
+  logs already-mirrored copies that would move under ``_hidden/`` and moves them only when
+  ARCHIVE_QUARANTINE_RECONCILE_APPLY is set. Nothing is deleted.
 * Per-target failure isolation: one target failing never stops the others.
 * Login-session rows are mirrored only when both the deployment flag and the target flag allow.
 """
@@ -40,14 +43,34 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from scraper.config import settings
 from scraper.corpus_record import judgment_record
+from scraper.corpus_visibility import judgment_servable, statute_servable
 from scraper.fetchers import read_raw
-from scraper.models import ArchiveObject, ArchiveTarget, Judgment, SourceProvenance, Statute, StatuteSection, StatuteSectionVersion
+from scraper.models import (
+    ArchiveObject,
+    ArchiveTarget,
+    DocumentQuarantine,
+    Judgment,
+    SourceProvenance,
+    Statute,
+    StatuteSection,
+    StatuteSectionVersion,
+)
 from scraper.notify import notify
 from scraper.parsers.pdf_writer import render_judgment_pdf_bytes
 from scraper.security import is_login_session
 from scraper.storage.adapters import ArchiveAdapter, ArchiveError, ObjectExists, build_adapter
 
 logger = logging.getLogger(__name__)
+
+HIDDEN_ROOT = "_hidden"
+
+
+def hidden_object_key(key: str) -> str:
+    """Ledger key after a quarantined object moves under ``_hidden/``."""
+    stripped = key.strip("/")
+    if stripped == HIDDEN_ROOT or stripped.startswith(HIDDEN_ROOT + "/"):
+        return stripped
+    return f"{HIDDEN_ROOT}/{stripped}"
 
 
 def _drive_folder_path_for_key(key: str) -> str:
@@ -131,6 +154,8 @@ def target_config(t: ArchiveTarget) -> Dict[str, Any]:
         cfg["root"] = t.root_path
     if t.target_type == "local_path" and t.root_path and not cfg.get("path"):
         cfg["path"] = t.root_path
+    if t.target_type == "google_drive":
+        cfg["redis_folder_lock"] = True
     return cfg
 
 
@@ -711,7 +736,7 @@ class ArchiveMirror:
         if limit <= 0:
             return []
         have = self._have_subquery(t)
-        q = select(Judgment).outerjoin(have, have.c.jid == Judgment.id).where(func.coalesce(have.c.c, 0) < JUDGMENT_OBJECT_COUNT)
+        q = select(Judgment).outerjoin(have, have.c.jid == Judgment.id).where(func.coalesce(have.c.c, 0) < JUDGMENT_OBJECT_COUNT, judgment_servable())
         policy = self._policy_clause(t)
         if policy is not None:
             q = q.where(policy)
@@ -724,9 +749,9 @@ class ArchiveMirror:
     async def lag(self, t: ArchiveTarget) -> Dict[str, Any]:
         """How far behind the corpus this target is (judgments it may hold)."""
         policy = self._policy_clause(t)
-        total_q = select(func.count()).select_from(Judgment)
+        total_q = select(func.count()).select_from(Judgment).where(judgment_servable())
         have = self._have_subquery(t)
-        unmirrored_q = select(func.count()).select_from(Judgment).outerjoin(have, have.c.jid == Judgment.id).where(func.coalesce(have.c.c, 0) < JUDGMENT_OBJECT_COUNT)
+        unmirrored_q = select(func.count()).select_from(Judgment).outerjoin(have, have.c.jid == Judgment.id).where(func.coalesce(have.c.c, 0) < JUDGMENT_OBJECT_COUNT, judgment_servable())
         if policy is not None:
             total_q, unmirrored_q = total_q.where(policy), unmirrored_q.where(policy)
         total = int((await self.db.execute(total_q)).scalar() or 0)
@@ -822,7 +847,7 @@ class ArchiveMirror:
             .select_from(Judgment)
             .outerjoin(have, have.c.jid == Judgment.id)
             .outerjoin(Prov, Prov.id == Judgment.original_document_id)
-            .where(func.coalesce(have.c.c, 0) < JUDGMENT_OBJECT_COUNT)
+            .where(func.coalesce(have.c.c, 0) < JUDGMENT_OBJECT_COUNT, judgment_servable())
         )
         policy = self._policy_clause(t)
         if policy is not None:
@@ -862,7 +887,7 @@ class ArchiveMirror:
         targets = await self.targets()
         if not targets:
             return {"targets": 0, "note": "no archive targets configured"}
-        newest = (await self.db.execute(select(Judgment).order_by(Judgment.promoted_at.desc()).limit(limit))).scalars().all()
+        newest = (await self.db.execute(select(Judgment).where(judgment_servable()).order_by(Judgment.promoted_at.desc()).limit(limit))).scalars().all()
         index_rows: List[List[str]] = []
         for t in targets:
             summary = self.summary.setdefault(t.name, {"written": 0, "exists": 0, "failed": 0, "skipped_policy": 0, "mismatch": 0, "backlog": 0})
@@ -979,6 +1004,7 @@ class ArchiveMirror:
                 select(StatuteSectionVersion.id, Statute.jurisdiction, Statute.name, StatuteSection.section_number, StatuteSectionVersion.version_no)
                 .join(StatuteSection, StatuteSection.id == StatuteSectionVersion.section_id)
                 .join(Statute, Statute.id == StatuteSection.statute_id)
+                .where(statute_servable())
                 .order_by(StatuteSectionVersion.created_at.desc())
             )
         ).all()
@@ -1080,6 +1106,99 @@ class ArchiveMirror:
             return {"ok": False, "error": str(exc)[:300]}
 
     # ------------------------------------------------------------------ reconcile
+    async def _quarantined_mirrored_objects(self, target: ArchiveTarget) -> List[ArchiveObject]:
+        """Ledger rows for quarantined judgments and statutes that are still outside ``_hidden/``."""
+        hidden_like = f"{HIDDEN_ROOT}/%"
+        visible = ~ArchiveObject.object_key.like(hidden_like)
+        judgment_rows = (
+            await self.db.execute(
+                select(ArchiveObject).where(
+                    ArchiveObject.target_id == target.id,
+                    ArchiveObject.status.in_(["written", "mismatch"]),
+                    ArchiveObject.judgment_id.in_(select(DocumentQuarantine.doc_id).where(DocumentQuarantine.doc_type == "judgment")),
+                    visible,
+                )
+            )
+        ).scalars().all()
+        statute_meta = (
+            await self.db.execute(
+                select(Statute.jurisdiction, Statute.name, StatuteSection.section_number, StatuteSectionVersion.version_no)
+                .join(StatuteSection, StatuteSection.id == StatuteSectionVersion.section_id)
+                .join(Statute, Statute.id == StatuteSection.statute_id)
+                .where(Statute.id.in_(select(DocumentQuarantine.doc_id).where(DocumentQuarantine.doc_type == "statute")))
+            )
+        ).all()
+        keys = [self._statute_key(row[0], row[1], row[2], row[3]) for row in statute_meta]
+        statute_rows: List[ArchiveObject] = []
+        for offset in range(0, len(keys), 500):
+            chunk = keys[offset : offset + 500]
+            statute_rows.extend(
+                (
+                    await self.db.execute(
+                        select(ArchiveObject).where(
+                            ArchiveObject.target_id == target.id,
+                            ArchiveObject.status.in_(["written", "mismatch"]),
+                            ArchiveObject.object_key.in_(chunk),
+                            visible,
+                        )
+                    )
+                ).scalars().all()
+            )
+        found = {row.id: row for row in list(judgment_rows) + statute_rows}
+        return [found[key] for key in sorted(found, key=lambda item: found[item].object_key)]
+
+    async def reconcile_quarantine(self) -> Dict[str, Any]:
+        """Log quarantined Drive objects that should move under ``_hidden/``.
+
+        Moving happens only when ARCHIVE_QUARANTINE_RECONCILE_APPLY is true. The default is a
+        dry-run. Files are moved, never deleted.
+        """
+        apply = bool(settings.ARCHIVE_QUARANTINE_RECONCILE_APPLY)
+        report: Dict[str, Any] = {"apply": apply, "would_move": [], "moved": [], "errors": []}
+        for target in await self.targets(for_reconcile=True):
+            if target.target_type != "google_drive":
+                continue
+            rows = await self._quarantined_mirrored_objects(target)
+            if not rows:
+                continue
+            adapter = None
+            if apply:
+                try:
+                    adapter = await asyncio.to_thread(self.adapter_factory, target.target_type, target_config(target))
+                except Exception as exc:
+                    report["errors"].append({"target": target.name, "error": str(exc)[:300]})
+                    logger.warning("archive quarantine reconcile: %s adapter failed: %s", target.name, exc)
+                    continue
+            for obj in rows:
+                dest = hidden_object_key(obj.object_key)
+                if dest == obj.object_key:
+                    continue
+                entry = {"target": target.name, "from": obj.object_key, "to": dest}
+                if not apply or adapter is None:
+                    logger.info("archive quarantine reconcile dry-run: would move %s -> %s on %s", obj.object_key, dest, target.name)
+                    report["would_move"].append(entry)
+                    continue
+                taken = (
+                    await self.db.execute(
+                        select(ArchiveObject.id).where(ArchiveObject.target_id == target.id, ArchiveObject.object_key == dest, ArchiveObject.id != obj.id).limit(1)
+                    )
+                ).first()
+                if taken is not None:
+                    report["errors"].append({**entry, "error": "destination key already in the ledger"})
+                    logger.warning("archive quarantine reconcile: %s already occupied on %s", dest, target.name)
+                    continue
+                try:
+                    await asyncio.to_thread(adapter.move_key, obj.object_key, dest)
+                except Exception as exc:
+                    report["errors"].append({**entry, "error": str(exc)[:300]})
+                    logger.warning("archive quarantine reconcile: move %s failed: %s", obj.object_key, exc)
+                    continue
+                obj.object_key = dest
+                report["moved"].append(entry)
+                logger.info("archive quarantine reconcile moved %s -> %s on %s", entry["from"], dest, target.name)
+            await self.db.flush()
+        return report
+
     async def reconcile(self, limit: Optional[int] = None) -> Dict[str, Any]:
         """Check stored objects against each target, least recently verified first.
 
@@ -1087,7 +1206,7 @@ class ArchiveMirror:
         it at the idle-in-transaction limit before it finished, and while it ran it held the target row the
         mirror updates, so Drive copies stopped (11 October 2026). With `limit`, a deadline and commit_progress
         a run checks a bounded slice and commits as it goes; the next run carries on from the oldest checks."""
-        report: Dict[str, Any] = {}
+        report: Dict[str, Any] = {"_quarantine": await self.reconcile_quarantine()}
         for t in await self.targets(for_reconcile=True):
             rep = {"checked": 0, "ok": 0, "missing": 0, "mismatch": 0, "error": None}
             if self._time_up():

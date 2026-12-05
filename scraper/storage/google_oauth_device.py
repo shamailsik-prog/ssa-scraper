@@ -5,8 +5,9 @@ IP and on an sslip.io host. Google only allows drive.file and drive.appdata on t
 drive.file can see files and folders this app creates. It cannot open a folder made by another
 app, which is why an existing-folder link stays on the advanced web-client path.
 
-The mirror (GoogleDriveAdapter) writes only with files().create, under the folder this flow
-creates or reuses. That is the whole of what drive.file can do.
+The mirror (GoogleDriveAdapter) creates files with files().create under the folder this flow
+creates or reuses, and moves those app-created files with files().update (parents only).
+It does not delete. Both stay inside drive.file.
 """
 
 from __future__ import annotations

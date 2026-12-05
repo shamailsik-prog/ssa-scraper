@@ -12,14 +12,121 @@ discovered URLs because their destinations are operator-configured.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import os
 import pathlib
 import posixpath
-from typing import Any, Dict, List, Optional
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+DRIVE_LIST_PAGE_SIZE = 200
+FOLDER_MIME = "application/vnd.google-apps.folder"
+_RELEASE_FOLDER_LOCK = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
+_cache_guard = threading.Lock()
+_segment_locks: Dict[Tuple[str, str], threading.Lock] = {}
+_segment_locks_guard = threading.Lock()
+_redis_state: Dict[str, Any] = {"client": None, "failed": False}
+_redis_state_guard = threading.Lock()
+
+
+def _drive_q(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _created_sort_key(item: Dict[str, Any]) -> Tuple[datetime, str]:
+    raw = str(item.get("createdTime") or "")
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        parsed = datetime.max.replace(tzinfo=timezone.utc)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return (parsed, str(item.get("id") or ""))
+
+
+def _oldest(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return min(items, key=_created_sort_key)
+
+
+def _segment_lock(parent: str, name: str) -> threading.Lock:
+    key = (parent, name)
+    with _segment_locks_guard:
+        lock = _segment_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _segment_locks[key] = lock
+        return lock
+
+
+def _redis_folder_key(parent: str, name: str) -> str:
+    digest = hashlib.sha256(f"{parent}\n{name}".encode()).hexdigest()
+    return f"archive:drive-folder:{digest}"
+
+
+def _shared_folder_redis():
+    """Process-wide Redis client for cross-process folder locks. None when Redis cannot be reached."""
+    with _redis_state_guard:
+        if _redis_state["failed"]:
+            return None
+        if _redis_state["client"] is not None:
+            return _redis_state["client"]
+        try:
+            import redis
+
+            from scraper.config import settings
+
+            client = redis.from_url(settings.REDIS_URL, socket_timeout=2, socket_connect_timeout=2)
+            client.ping()
+        except Exception as exc:
+            _redis_state["failed"] = True
+            logger.warning("drive folder lock: redis unavailable (%s); using the process lock", type(exc).__name__)
+            return None
+        _redis_state["client"] = client
+        return client
+
+
+class _RedisFolderLock:
+    """Best-effort Redis lock around one parent+name. The process lock is always held outside this."""
+
+    def __init__(self, client, parent: str, name: str):
+        self.client = client
+        self.key = _redis_folder_key(parent, name)
+        self.token = uuid.uuid4().hex
+        self.held = False
+
+    def __enter__(self):
+        if self.client is None:
+            return self
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                ok = self.client.set(self.key, self.token, nx=True, ex=60)
+            except Exception as exc:
+                logger.warning("drive folder lock: redis error (%s); continuing with the process lock", type(exc).__name__)
+                return self
+            if ok:
+                self.held = True
+                return self
+            if time.monotonic() >= deadline:
+                logger.warning("drive folder lock: redis lock busy; continuing with the process lock")
+                return self
+            time.sleep(0.05)
+
+    def __exit__(self, exc_type, exc, tb):
+        if not self.held or self.client is None:
+            return False
+        try:
+            self.client.eval(_RELEASE_FOLDER_LOCK, 1, self.key, self.token)
+        except Exception as release_exc:
+            logger.warning("drive folder lock: redis release failed (%s)", type(release_exc).__name__)
+        return False
 
 
 class ArchiveError(RuntimeError):
@@ -390,9 +497,15 @@ class GoogleDriveAdapter(ArchiveAdapter):
 
     Every call passes ``supportsAllDrives`` so a ``folder_id`` inside a Shared Drive works.
 
-    Writes are ``files().create`` only: folders and files this app creates. The Connect with
-    Google device flow grants ``drive.file``, which can see those and cannot open a folder
-    created by another app. Listing and reading stay inside folders this app can already see.
+    Writes are ``files().create`` and, when a quarantined object or a duplicate folder is
+    reconciled, ``files().update`` (addParents/removeParents). Nothing is permanently deleted.
+    The web-client token (MAIN) and the device-flow token (FS) both grant ``drive.file``:
+    list, get, create, and update stay inside files this app created. OAuth setup is unchanged.
+
+    Folder get-or-create is serialized per parent id + name with a process lock and, when the
+    target config sets ``redis_folder_lock`` (or passes ``folder_lock_redis``), a Redis lock.
+    After create, the folder is listed again and the oldest createdTime wins so a raced
+    duplicate is not the one later writes use.
     """
 
     target_type = "google_drive"
@@ -416,37 +529,157 @@ class GoogleDriveAdapter(ArchiveAdapter):
 
         return build("drive", "v3", credentials=google_drive_credentials(config), cache_discovery=False)
 
+    def _folder_redis(self):
+        injected = self.config.get("folder_lock_redis")
+        if injected is not None:
+            return injected
+        if self.config.get("redis_folder_lock"):
+            return _shared_folder_redis()
+        return None
+
     def _list(self, **kwargs):
         return self.service.files().list(supportsAllDrives=True, includeItemsFromAllDrives=True, **kwargs).execute()
 
+    def _list_all(self, q: str, fields: str) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        page = None
+        for _ in range(10000):
+            kwargs: Dict[str, Any] = {"q": q, "fields": fields, "pageSize": DRIVE_LIST_PAGE_SIZE}
+            if page:
+                kwargs["pageToken"] = page
+            res = self._list(**kwargs)
+            out.extend(res.get("files") or [])
+            page = res.get("nextPageToken")
+            if not page:
+                break
+        return out
+
+    def _folders_named(self, parent: str, name: str) -> List[Dict[str, Any]]:
+        q = (
+            f"name = '{_drive_q(name)}' and '{_drive_q(parent)}' in parents "
+            f"and mimeType = '{FOLDER_MIME}' and trashed = false"
+        )
+        return self._list_all(q, "nextPageToken, files(id,name,mimeType,createdTime,parents)")
+
+    def _files_named(self, parent: str, name: str) -> List[Dict[str, Any]]:
+        q = (
+            f"name = '{_drive_q(name)}' and '{_drive_q(parent)}' in parents "
+            f"and mimeType != '{FOLDER_MIME}' and trashed = false"
+        )
+        return self._list_all(q, "nextPageToken, files(id,name,mimeType,createdTime,md5Checksum,parents)")
+
+    def _create_folder(self, parent: str, name: str) -> str:
+        created = self.service.files().create(
+            body={"name": name, "mimeType": FOLDER_MIME, "parents": [parent]},
+            fields="id,createdTime",
+            supportsAllDrives=True,
+        ).execute()
+        return created["id"]
+
+    def _locked_get_or_create(self, parent: str, name: str, create: bool) -> Optional[str]:
+        """Look up by name+parent, create under a lock, then pick the oldest folder if several exist."""
+        with _segment_lock(parent, name):
+            with _RedisFolderLock(self._folder_redis(), parent, name):
+                matches = self._folders_named(parent, name)
+                if matches:
+                    return _oldest(matches)["id"]
+                if not create:
+                    return None
+                created = self._create_folder(parent, name)
+                matches = self._folders_named(parent, name)
+                if not matches:
+                    return created
+                return _oldest(matches)["id"]
+
     def _folder_for(self, path: str, create: bool) -> Optional[str]:
         path = path.strip("/")
-        if path in self._folder_cache:
-            return self._folder_cache[path]
+        if not path:
+            return self.root_folder_id
+        with _cache_guard:
+            cached = self._folder_cache.get(path)
+        if cached:
+            return cached
         parent_path, _, name = path.rpartition("/")
         parent = self._folder_for(parent_path, create)
         if parent is None:
             return None
-        q = f"name = '{name.replace(chr(39), chr(92) + chr(39))}' and '{parent}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-        res = self._list(q=q, fields="files(id)", pageSize=1)
-        files = res.get("files", [])
-        if files:
-            fid = files[0]["id"]
-        elif create:
-            fid = self.service.files().create(body={"name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parent]}, fields="id", supportsAllDrives=True).execute()["id"]
-        else:
+        fid = self._locked_get_or_create(parent, name, create)
+        if fid is None:
             return None
-        self._folder_cache[path] = fid
+        with _cache_guard:
+            self._folder_cache[path] = fid
         return fid
 
+    def ensure_subpath(self, parent_id: str, relative_dir: str) -> str:
+        """Create each path segment under ``parent_id``. Empty ``relative_dir`` returns ``parent_id``."""
+        current = parent_id
+        for part in [p for p in (relative_dir or "").split("/") if p]:
+            created = self._locked_get_or_create(current, part, True)
+            if not created:
+                raise ArchiveError(f"could not create folder {part}")
+            current = created
+        return current
+
+    def list_children(self, folder_id: str) -> List[Dict[str, Any]]:
+        """Direct children of an app-created folder: id, name, mimeType, createdTime, md5Checksum, parents."""
+        q = f"'{_drive_q(folder_id)}' in parents and trashed = false"
+        return self._list_all(q, "nextPageToken, files(id,name,mimeType,createdTime,md5Checksum,parents)")
+
+    def move_item(self, file_id: str, *, add_parent: str, remove_parent: str = "") -> None:
+        """Move an app-created file or folder. Does not delete or trash it."""
+        kwargs: Dict[str, Any] = {"fileId": file_id, "supportsAllDrives": True, "fields": "id, parents"}
+        if add_parent:
+            kwargs["addParents"] = add_parent
+        if remove_parent:
+            kwargs["removeParents"] = remove_parent
+        if "addParents" not in kwargs and "removeParents" not in kwargs:
+            return
+        self.service.files().update(**kwargs).execute()
+
+    def file_ids_for_key(self, key: str) -> List[str]:
+        """Every non-folder file id at ``key``, including copies that sit in a duplicate folder."""
+        parts = [p for p in self._key(key).split("/") if p]
+        if not parts:
+            return []
+        *dirs, filename = parts
+        parents = [self.root_folder_id]
+        for name in dirs:
+            nxt: List[str] = []
+            for parent in parents:
+                nxt.extend(item["id"] for item in self._folders_named(parent, name))
+            parents = nxt
+            if not parents:
+                return []
+        ids: List[str] = []
+        for parent in parents:
+            ids.extend(item["id"] for item in self._files_named(parent, filename))
+        return ids
+
+    def move_key(self, src_key: str, dest_key: str) -> None:
+        """Move every Drive file at ``src_key`` into the canonical folder for ``dest_key``."""
+        ids = self.file_ids_for_key(src_key)
+        if not ids:
+            raise ArchiveError(f"missing {src_key}")
+        dest = self._key(dest_key)
+        folder, _, _name = dest.rpartition("/")
+        parent = self._folder_for(folder, create=True)
+        if not parent:
+            raise ArchiveError(f"no folder for {dest_key}")
+        for fid in ids:
+            meta = self.service.files().get(fileId=fid, fields="parents", supportsAllDrives=True).execute()
+            current = [p for p in (meta.get("parents") or []) if p and p != parent]
+            if not current and parent in (meta.get("parents") or []):
+                continue
+            self.move_item(fid, add_parent=parent, remove_parent=",".join(current))
+
     def _file_id(self, key: str) -> Optional[str]:
+        """File id in the canonical folder only. Copies in a duplicate folder are left for dedupe-plan."""
         k = self._key(key)
         folder, _, name = k.rpartition("/")
         parent = self._folder_for(folder, create=False)
         if parent is None:
             return None
-        q = f"name = '{name.replace(chr(39), chr(92) + chr(39))}' and '{parent}' in parents and trashed = false"
-        files = self._list(q=q, fields="files(id,size)", pageSize=1).get("files", [])
+        files = self._files_named(parent, name)
         return files[0]["id"] if files else None
 
     def ensure_tree(self, key: str) -> None:
