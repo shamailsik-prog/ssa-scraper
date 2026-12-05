@@ -83,6 +83,10 @@ from scraper.pls_search_harvest_core import (
     attempts_exhausted_error,
     PARENT_WALK_CURSOR_KEY,
     PARENT_WALK_DONE_CURSOR_KEY,
+    PARENT_WALK_RESUME_KEY,
+    GAP0_EXEMPT_CLAIM_AT_KEY,
+    PRE_FRONTIER_PRIORITY_BASE,
+    is_citation_only_query,
     normalise_reporter,
     is_base_reporter_year_query,
     parent_walk_cursor_state,
@@ -116,6 +120,11 @@ from scraper.tasks.search_map import active_map, map_as_dict
 # invisible next to the task result.
 logger = get_task_logger(__name__)
 logger.setLevel(logging.INFO)
+
+# Set by pls_admin requeue / resplit. One claim, then the row is an ordinary gap-0 again.
+OPERATOR_REQUEUE_CURSOR_KEY = "harvest_operator_requeue"
+# Set when a gap-0 in_progress row is reclaimed after the lease. It must not keep the 6h window.
+GAP0_STALE_RELEASE_KEY = "harvest_gap0_stale"
 
 
 async def _source_row(db: AsyncSession) -> ScraperSource:
@@ -803,19 +812,86 @@ def _due_positive_gap_exists(cutoff: datetime, *, slot: Optional[int], take_over
     return exists(_scoped(stmt, other, slot=slot, take_over=take_over))
 
 
+def _cursor_flag_true(model, key: str):
+    """JSON true, as stored for cursor flags.
+
+    A missing key is false, not NULL. ``astext IN (...)`` is NULL when the key
+    is absent, and OR-ing that into the exemption would drop ordinary gap-0 rows.
+    """
+    raw = model.cursor_json[key].astext
+    return and_(raw.is_not(None), raw.in_(("true", "True", "1")))
+
+
+def _cursor_flag_absent(model, key: str):
+    """True when the flag is missing or not JSON true.
+
+    ``NOT (astext = 'true')`` is NULL when the key is absent, and a WHERE drops
+    those rows. An absent flag must stay in the ordinary gap-0 window.
+    """
+    raw = model.cursor_json[key].astext
+    return or_(raw.is_(None), raw == "", ~raw.in_(("true", "True", "1")))
+
+
+def _gap0_throttle_exempt_clause(model=None):
+    """Seed-historical rows and a pls_admin requeue are outside the gap-0 window.
+
+    A year before the priority frontier, a historical priority, or the operator
+    flag. Ordinary current-band gap-0 rows are not exempt.
+    """
+    model = model or PlsSearchHarvestQuery
+    return or_(
+        _pre_frontier_year_clause(model),
+        model.priority >= PRE_FRONTIER_PRIORITY_BASE,
+        _cursor_flag_true(model, OPERATOR_REQUEUE_CURSOR_KEY),
+    )
+
+
 def _recent_open_gap0_exists(cutoff: datetime, *, slot: Optional[int], take_over: bool):
-    """An open gap-0 row already took a tick inside the cooldown window."""
+    """An ordinary open gap-0 row already took a tick inside the cooldown window.
+
+    Pending rows count for the full 6h. An in_progress row counts only while its
+    lease is still fresh, so a stale in_progress row cannot hold the window until
+    the 6h mark. Seed-historical rows, operator requeues, and a gap-0 row released
+    by lease reclaim are not the token.
+    """
     recent = aliased(PlsSearchHarvestQuery)
+    lease_cutoff = datetime.now(timezone.utc) - search_harvest_lease()
+    holds_window = or_(
+        and_(recent.status == "pending", recent.last_run_at >= cutoff),
+        and_(recent.status == "in_progress", recent.last_run_at >= lease_cutoff),
+    )
     stmt = select(recent.id).where(
         recent.source_name == SOURCE_NAME,
-        recent.status.in_(("pending", "in_progress")),
+        holds_window,
         _remaining_gap_sql(recent) <= 0,
         recent.last_run_at.is_not(None),
-        recent.last_run_at >= cutoff,
         ~citation_only_sql_clause(recent),
-        ~_pre_frontier_year_clause(recent),
+        ~_gap0_throttle_exempt_clause(recent),
+        _cursor_flag_absent(recent, GAP0_STALE_RELEASE_KEY),
     )
     return exists(_scoped(stmt, recent, slot=slot, take_over=take_over))
+
+
+def _exempt_gap0_budget_open(cutoff: datetime, *, slot: Optional[int], take_over: bool):
+    """Whether another exempt gap-0 row may run inside this window.
+
+    0 (the default) is no window cap: each slot still claims one row per tick.
+    A positive budget counts harvest_gap0_exempt_at stamps inside the window,
+    including after the row is done and after its operator flag is consumed.
+    """
+    budget = int(getattr(settings, "PLS_SEARCH_HARVEST_GAP0_EXEMPT_BUDGET", 0) or 0)
+    if budget <= 0:
+        return true()
+    recent = aliased(PlsSearchHarvestQuery)
+    stamp = recent.cursor_json[GAP0_EXEMPT_CLAIM_AT_KEY].astext
+    stmt = select(func.count(recent.id)).where(
+        recent.source_name == SOURCE_NAME,
+        stamp.is_not(None),
+        stamp != "",
+        stamp >= cutoff.isoformat(),
+    )
+    counted = _scoped(stmt, recent, slot=slot, take_over=take_over).scalar_subquery()
+    return counted < budget
 
 
 def search_harvest_lease() -> timedelta:
@@ -924,13 +1000,16 @@ def _backlog_fallback_clause():
 
 
 def _gap_focus_eligibility(*, slot: Optional[int], take_over: bool):
-    """Largest remaining gaps first. Open gap-0 rows wait until that pass cools.
+    """Largest remaining gaps first. Ordinary open gap-0 rows wait until that pass cools.
 
     Done and split rows with a gap are eligible once the gapped-reopen cooldown
     has elapsed. A split parent that already has shards is not: the shard with
-    the gap is the row to claim. Open gap-0 rows run only when no positive gap
-    is due, the row itself has cooled, and no other open gap-0 row has run
-    inside the same window.
+    the gap is the row to claim. An ordinary gap-0 row runs only when no positive
+    gap is due, the row itself has cooled, and no other ordinary gap-0 row holds
+    the window. A seed-historical row or a pls_admin requeue skips that window
+    (and its own cooldown) so the backlog keeps moving one row per tick. A
+    positive PLS_SEARCH_HARVEST_GAP0_EXEMPT_BUDGET caps how many of those may
+    run inside one window.
     """
     cutoff = _gap_focus_cutoff()
     cooled = or_(
@@ -949,13 +1028,20 @@ def _gap_focus_eligibility(*, slot: Optional[int], take_over: bool):
             ),
         ),
     )
+    exempt = _gap0_throttle_exempt_clause()
     gap0 = and_(
         PlsSearchHarvestQuery.status.in_(("pending", "in_progress")),
         _remaining_gap_sql() <= 0,
         ~_citation_only_clause(),
-        cooled,
         ~_due_positive_gap_exists(cutoff, slot=slot, take_over=take_over),
-        ~_recent_open_gap0_exists(cutoff, slot=slot, take_over=take_over),
+        or_(
+            and_(exempt, _exempt_gap0_budget_open(cutoff, slot=slot, take_over=take_over)),
+            and_(
+                ~exempt,
+                cooled,
+                ~_recent_open_gap0_exists(cutoff, slot=slot, take_over=take_over),
+            ),
+        ),
     )
     return and_(_retry_ready_clause(), or_(gap_positive, gap0))
 
@@ -1105,6 +1191,30 @@ async def _query_lock_held(row_id, redis_client) -> bool:
         return True
 
 
+def _ledger_gap(row: PlsSearchHarvestQuery) -> int:
+    return max(
+        int(row.gap_size or 0),
+        compute_gap_size(
+            row.site_total_results,
+            int(row.rows_known or 0),
+            int(row.rows_seen or 0),
+        ),
+    )
+
+
+def _release_stale_gap0_window(row: PlsSearchHarvestQuery, cursor: Dict[str, Any]) -> None:
+    """A gap-0 row past the lease must not stay the 6h token after it returns to pending.
+
+    The row itself stays on the cooldown (last_run_at is kept, and a clean reclaim
+    does not set harvest_reclaim_open). Positive-gap reclaims are unchanged.
+    """
+    if is_citation_only_query(row.query_json):
+        return
+    if _ledger_gap(row) > 0:
+        return
+    cursor[GAP0_STALE_RELEASE_KEY] = True
+
+
 def _note_lease_reclaim(row: PlsSearchHarvestQuery, *, now: datetime, lease: timedelta) -> None:
     cursor = dict(row.cursor_json or {})
     error = (row.last_error or "").strip()
@@ -1114,6 +1224,7 @@ def _note_lease_reclaim(row: PlsSearchHarvestQuery, *, now: datetime, lease: tim
         row.status = "pending"
         cursor.pop("harvest_retry_after", None)
         cursor.pop("harvest_reclaim_open", None)
+        _release_stale_gap0_window(row, cursor)
         row.cursor_json = cursor
         return
     attempts = int(cursor.get("harvest_attempts") or 0) + 1
@@ -1132,6 +1243,7 @@ def _note_lease_reclaim(row: PlsSearchHarvestQuery, *, now: datetime, lease: tim
         else:
             cursor.pop("harvest_retry_after", None)
         cursor["harvest_reclaim_open"] = True
+        _release_stale_gap0_window(row, cursor)
     row.cursor_json = cursor
 
 
@@ -1139,6 +1251,39 @@ def _consume_reclaim_flag(row: PlsSearchHarvestQuery) -> None:
     cursor = dict(row.cursor_json or {})
     if cursor.pop("harvest_reclaim_open", None) is None:
         return
+    row.cursor_json = cursor
+
+
+def _row_gap0_exempt(row: PlsSearchHarvestQuery) -> bool:
+    """Python twin of _gap0_throttle_exempt_clause, for the row about to be claimed."""
+    if is_citation_only_query(row.query_json) or _ledger_gap(row) > 0:
+        return False
+    cursor = row.cursor_json or {}
+    if cursor.get(OPERATOR_REQUEUE_CURSOR_KEY):
+        return True
+    if _row_is_pre_frontier(row):
+        return True
+    return int(row.priority or 0) >= PRE_FRONTIER_PRIORITY_BASE
+
+
+def _note_exempt_gap0_claim(row: PlsSearchHarvestQuery, now: datetime) -> None:
+    """Remember this exempt gap-0 claim for the window budget.
+
+    The operator flag is consumed on this claim, and a finished row leaves
+    pending. The stamp stays so a positive budget still counts the claim.
+    """
+    if not _row_gap0_exempt(row):
+        return
+    cursor = dict(row.cursor_json or {})
+    cursor[GAP0_EXEMPT_CLAIM_AT_KEY] = now.isoformat()
+    row.cursor_json = cursor
+
+
+def _consume_cursor_flag(row: PlsSearchHarvestQuery, key: str) -> None:
+    cursor = dict(row.cursor_json or {})
+    if key not in cursor:
+        return
+    cursor.pop(key, None)
     row.cursor_json = cursor
 
 
@@ -1215,12 +1360,16 @@ async def claim_next_query(
             except SessionLockHeld:
                 await lock.release()
                 continue
+            claimed_at = datetime.now(timezone.utc)
+            _note_exempt_gap0_claim(row, claimed_at)
             _consume_reclaim_flag(row)
+            _consume_cursor_flag(row, OPERATOR_REQUEUE_CURSOR_KEY)
+            _consume_cursor_flag(row, GAP0_STALE_RELEASE_KEY)
             row.status = "in_progress"
             row.slot = slot
             # stamped at once, so a row that ends its run early (an interrupted page) goes behind its equals.
             # cursor_json, counters, and last_error stay so a done/split gap can resume without a reopen wipe.
-            row.last_run_at = datetime.now(timezone.utc)
+            row.last_run_at = claimed_at
             await db.commit()
             return row, lock
     await db.commit()  # ends the transaction that held the candidates' row locks
@@ -1772,17 +1921,15 @@ class SearchHarvestRunner:
                             query_row.status = "split"
                             query_row.split_reason = f"site_total={site_total} rows_seen={rows_seen} reached cap={cap}"
                             break
-                        await self._stop_parent_walk_short(
+                        await self._progress_capped_parent_walk(
                             query_row,
                             cursor,
+                            search_map=search_map,
+                            cap=cap,
                             site_total=site_total,
                             rows_seen=rows_seen,
                             rows_known=rows_known,
                             rows_unlinked=rows_unlinked,
-                            reason=(
-                                f"parent walk reached cap={cap} and added no new split; "
-                                f"rows_known={rows_known} site_total={site_total}"
-                            ),
                         )
                         break
                     if children:
@@ -2051,6 +2198,121 @@ class SearchHarvestRunner:
         query_row.last_error = (
             f"{UNRESOLVED_LINKED_GAP_PREFIX}: {linked_unseen} row(s) still unmatched after detail fetch"
         )[:1000]
+
+    async def _progress_capped_parent_walk(
+        self,
+        query_row: PlsSearchHarvestQuery,
+        cursor: Dict[str, Any],
+        *,
+        search_map: Dict[str, Any],
+        cap: int,
+        site_total: Optional[int],
+        rows_seen: int,
+        rows_known: int,
+        rows_unlinked: int,
+    ) -> None:
+        """The parent is at the cap and its next split keys already exist.
+
+        Requeue a finished child that still has a gap, and split a capped child
+        one dimension further when that yields new keys. The page reached is
+        stored so a later arm continues there. The walk then stops, so the
+        automatic pass does not start the same walk over from page 1.
+        """
+        kids = (
+            await self.db.execute(
+                select(PlsSearchHarvestQuery).where(
+                    PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+                    PlsSearchHarvestQuery.parent_id == query_row.id,
+                )
+            )
+        ).scalars().all()
+        court_options = _court_options_from_map(search_map or {})
+        roles = set(((search_map or {}).get("fields") or {}).keys()) | {"court", "keyword"}
+        bench_options = [
+            str(o)
+            for o in (((search_map or {}).get("fields") or {}).get("bench") or {}).get("options") or []
+        ]
+        requeued = 0
+        further = 0
+        finished = {"done", "done_unlinked", "skipped", "failed"}
+        for child in kids:
+            status = (child.status or "").lower()
+            if status == "in_progress":
+                continue
+            child_gap = _ledger_gap(child)
+            capped_child = is_capped(child.site_total_results, int(child.rows_seen or 0), cap)
+            if capped_child and status != "pending":
+                narrower = split_oversized_query(
+                    dict(child.query_json or {}),
+                    int(child.site_total_results if child.site_total_results is not None else child.rows_seen or cap),
+                    result_cap=cap,
+                    court_options=court_options,
+                    available_roles=roles,
+                    bench_options=bench_options,
+                    search_map=search_map or {},
+                )
+                added = 0
+                if narrower:
+                    added = await self._enqueue_split_children(
+                        child,
+                        narrower,
+                        int(child.site_total_results or child.rows_seen or cap),
+                        cap,
+                    )
+                if added:
+                    child.status = "split"
+                    child.split_reason = (
+                        f"parent walk cap={cap} split this child further; added={added}"
+                    )[:500]
+                    further += added
+                    continue
+            if child_gap > 0 and status in finished:
+                _mark_requeued(child)
+                requeued += 1
+        try:
+            page = int(cursor.get("page") or 1)
+        except (TypeError, ValueError):
+            page = 1
+        resume = {"page": page, "rows_seen": int(rows_seen)}
+        if cursor.get("next_url"):
+            resume["next_url"] = cursor.get("next_url")
+        cursor[PARENT_WALK_RESUME_KEY] = resume
+        gap = compute_gap_size(site_total, rows_known, rows_seen, rows_unlinked=rows_unlinked)
+        if requeued or further:
+            reason = (
+                f"parent walk cap={cap} progressed: requeued={requeued} further_splits={further}; "
+                f"gap={gap} page={page}; rows_known={rows_known} site_total={site_total}"
+            )
+            logger.info(
+                "PLS search harvest %s parent walk cap=%s progressed: requeued=%s further_splits=%s gap=%s page=%s",
+                query_row.query_key,
+                cap,
+                requeued,
+                further,
+                gap,
+                page,
+            )
+        else:
+            reason = (
+                f"parent walk cap={cap} terminal: no child gap to requeue or split; "
+                f"gap={gap} page={page}; rows_known={rows_known} site_total={site_total}"
+            )
+            logger.info(
+                "PLS search harvest %s parent walk cap=%s terminal: no child gap to requeue or split; gap=%s page=%s",
+                query_row.query_key,
+                cap,
+                gap,
+                page,
+            )
+        await self._stop_parent_walk_short(
+            query_row,
+            cursor,
+            site_total=site_total,
+            rows_seen=rows_seen,
+            rows_known=rows_known,
+            rows_unlinked=rows_unlinked,
+            reason=reason,
+        )
 
     async def _stop_parent_walk_short(
         self,
@@ -2459,8 +2721,46 @@ def _row_matches_requeue(row: PlsSearchHarvestQuery, wanted: Set[str]) -> bool:
     return False
 
 
+def _row_is_pre_frontier(row: PlsSearchHarvestQuery) -> bool:
+    year = _query_year(row.query_json)
+    reporter = str((row.query_json or {}).get("reporter") or "").strip()
+    if not reporter or year is None:
+        return False
+    frontier = priority_frontier_year(int(settings.PLS_EARLIEST_YEAR or 0))
+    return year < frontier
+
+
+def _gap0_operator_stamp_due(row: PlsSearchHarvestQuery) -> bool:
+    """A current-band gap-0 row requeued before the operator flag existed.
+
+    It is already pending, so a second ``requeue --apply`` would otherwise leave
+    it inside the 6h window. Historical rows are exempt without the flag.
+    """
+    if (row.status or "").lower() != "pending":
+        return False
+    cursor = row.cursor_json or {}
+    if cursor.get(OPERATOR_REQUEUE_CURSOR_KEY):
+        return False
+    if is_citation_only_query(row.query_json) or is_paused_harvest_error(row.last_error):
+        return False
+    if _ledger_gap(row) > 0 or _row_is_pre_frontier(row):
+        return False
+    if int(row.priority or 0) >= PRE_FRONTIER_PRIORITY_BASE:
+        return False
+    last = row.last_run_at
+    if last is None:
+        return False
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return last >= datetime.now(timezone.utc) - GAPPED_REOPEN_COOLDOWN
+
+
 def _needs_claim_refresh(row: PlsSearchHarvestQuery) -> bool:
-    """A pending row is already queued unless a backoff is holding it."""
+    """A pending row is already queued unless a backoff is holding it.
+
+    A current-band gap-0 row whose last run is still inside the 6h window is
+    queued again once, so ``requeue --apply`` can stamp the operator exemption.
+    """
     if (row.status or "").lower() != "pending":
         return True
     cursor = row.cursor_json or {}
@@ -2468,32 +2768,56 @@ def _needs_claim_refresh(row: PlsSearchHarvestQuery) -> bool:
         return True
     if is_paused_harvest_error(row.last_error):
         return True
+    if _gap0_operator_stamp_due(row):
+        return True
     return False
 
 
 def _mark_requeued(row: PlsSearchHarvestQuery) -> None:
-    """Return a stuck row to pending without pretending its counts reconcile."""
+    """Return a stuck row to pending without pretending its counts reconcile.
+
+    The operator flag lets this gap-0 row past the 6h window on its next claim.
+    """
     row.status = "pending"
-    row.cursor_json = _clear_lease_backoff(row.cursor_json)
+    cursor = _clear_lease_backoff(row.cursor_json)
+    cursor[OPERATOR_REQUEUE_CURSOR_KEY] = True
+    row.cursor_json = cursor
     row.last_error = None
 
 
 def _arm_parent_walk(row: PlsSearchHarvestQuery) -> None:
     """Queue one direct paged walk of a parent whose keyword children are finished.
 
-    Counts and site_total stay. The page cursor starts at 1 so the walk is not a
+    Counts and site_total stay. A walk that already reached the cap resumes at
+    the stored page. Otherwise the page cursor starts at 1 so the walk is not a
     confirming reread of a short page. Lease attempts are cleared, including an
     attempts-exhausted failure that would otherwise fail again before a fetch.
+    This does not stamp the gap-0 operator flag.
     """
     row.status = "pending"
     cursor = _clear_lease_backoff(row.cursor_json)
-    cursor["page"] = 1
+    resume = cursor.get(PARENT_WALK_RESUME_KEY)
+    page = 1
+    next_url = None
+    if isinstance(resume, dict):
+        try:
+            page = int(resume.get("page") or 1)
+        except (TypeError, ValueError):
+            page = 1
+        next_url = resume.get("next_url") or None
+    if page < 1:
+        page = 1
+    cursor["page"] = page
     cursor["row_index"] = 0
-    cursor.pop("next_url", None)
+    if next_url:
+        cursor["next_url"] = next_url
+    else:
+        cursor.pop("next_url", None)
     cursor[PARENT_WALK_CURSOR_KEY] = True
     cursor.pop(PARENT_WALK_DONE_CURSOR_KEY, None)
     row.cursor_json = cursor
-    row.pages_enumerated = 0
+    if page <= 1 and not next_url:
+        row.pages_enumerated = 0
     row.last_error = None
 
 
@@ -2613,6 +2937,7 @@ def _mark_resplit(row: PlsSearchHarvestQuery) -> None:
     kept = fresh_cursor_keeping_annexure_state(row.cursor_json)
     for key in ("harvest_attempts", "harvest_retry_after", "harvest_reclaim_open", "harvest_empty_passes"):
         kept.pop(key, None)
+    kept[OPERATOR_REQUEUE_CURSOR_KEY] = True
     row.cursor_json = kept
     row.last_error = None
 

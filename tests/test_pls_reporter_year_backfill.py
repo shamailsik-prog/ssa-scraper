@@ -950,3 +950,207 @@ async def test_automatic_progress_reaches_a_finished_parent_behind_kept_splits(d
     assert target.rows_seen >= target.site_total_results
     for parent in kept:
         assert parent.status == "split"
+
+
+def _capture_harvest_logs():
+    import logging
+
+    records: list[str] = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = _Handler()
+    harvest.logger.addHandler(handler)
+    return records, handler
+
+
+def test_env_example_reporter_floor_examples_match_builtin_years():
+    """The sample PLS_REPORTER_EARLIEST_YEARS override uses the built-in floors.
+
+    PTD=1952 and YLR=1992 disagree with the floors listed on the lines above
+    (PTD 1959, YLR 1999) and with REPORTER_EARLIEST_YEARS.
+    """
+    from pathlib import Path
+
+    from scraper.pls_search_harvest_core import REPORTER_EARLIEST_YEARS
+
+    text = Path(".env.example").read_text(encoding="utf-8")
+    assert "PTD=1952" not in text
+    assert "YLR=1992" not in text
+    assert f"PTD={REPORTER_EARLIEST_YEARS['PTD']}" in text
+    assert f"YLR={REPORTER_EARLIEST_YEARS['YLR']}" in text
+
+
+async def test_parent_walk_at_cap_requeues_a_child_that_still_has_a_gap(db, monkeypatch):
+    """SCMR 2025 / PLD 2017: cap with no new parent split must move a gapped child.
+
+    The parent returns to split, the child with the gap becomes pending, and a
+    later automatic pass does not arm the same walk again.
+    """
+    parent = await _year_query(
+        db,
+        year=2025,
+        status="in_progress",
+        rows_seen=500,
+        rows_known=500,
+        site_total_results=763,
+        gap_size=263,
+        pages_enumerated=4,
+        cursor_json={"page": 4, "row_index": 0, "harvest_parent_walk": True},
+        query_key="search:reporter=SCMR|year=2025|keyword=a",
+        query_json={"reporter": "SCMR", "year": 2025, "keyword": "a"},
+        priority=900,
+    )
+    child = _keyword_child(parent, "a", "done")
+    child.query_json = {"reporter": "SCMR", "year": 2025, "keyword": "a", "court": "SC"}
+    child.query_key = "search:reporter=SCMR|year=2025|court=SC|keyword=a"
+    child.rows_seen = 40
+    child.rows_known = 28
+    child.site_total_results = 40
+    child.gap_size = 12
+    db.add(child)
+    await db.commit()
+    records, handler = _capture_harvest_logs()
+    try:
+        runner = _runner(db, monkeypatch, html="<p>capped page</p>", rows=[], total=763)
+        await runner.run_query(parent, {})
+    finally:
+        harvest.logger.removeHandler(handler)
+
+    assert parent.status == "split"
+    assert parent.gap_size == 263
+    assert parent.cursor_json.get("harvest_parent_walk_done") is True
+    assert "harvest_parent_walk" not in parent.cursor_json
+    assert int((parent.cursor_json.get("harvest_parent_walk_resume") or {}).get("page") or 0) == 4
+    assert child.status == "pending"
+    assert child.rows_known == 28
+    assert child.gap_size == 12
+    assert "progressed" in (parent.last_error or "")
+    assert "requeued=1" in (parent.last_error or "")
+    assert any("progressed" in line and "requeued=1" in line for line in records)
+
+    armed = await harvest.progress_finished_split_parents(db, dry_run=False, limit=5)
+    assert armed["parent_walks"] == 0
+    assert parent.status == "split"
+    assert "harvest_parent_walk" not in (parent.cursor_json or {})
+
+
+async def test_parent_walk_at_cap_is_terminal_when_no_child_has_a_gap(db, monkeypatch):
+    parent = await _year_query(
+        db,
+        year=2017,
+        status="in_progress",
+        rows_seen=500,
+        rows_known=418,
+        site_total_results=500,
+        gap_size=82,
+        pages_enumerated=3,
+        cursor_json={"page": 3, "row_index": 0, "harvest_parent_walk": True},
+        query_key="search:reporter=PLD|year=2017|keyword=i",
+        query_json={"reporter": "PLD", "year": 2017, "keyword": "i"},
+        priority=918,
+    )
+    child = _keyword_child(parent, "i", "done")
+    child.query_json = {"reporter": "PLD", "year": 2017, "keyword": "i", "court": "SC"}
+    child.query_key = "search:reporter=PLD|year=2017|court=SC|keyword=i"
+    db.add(child)
+    await db.commit()
+    records, handler = _capture_harvest_logs()
+    try:
+        runner = _runner(db, monkeypatch, html="<p>capped page</p>", rows=[], total=500)
+        await runner.run_query(parent, {})
+    finally:
+        harvest.logger.removeHandler(handler)
+
+    assert parent.status == "split"
+    assert parent.gap_size == 82
+    assert child.status == "done"
+    assert parent.cursor_json.get("harvest_parent_walk_done") is True
+    assert "terminal" in (parent.last_error or "")
+    assert "added no new split" not in (parent.last_error or "")
+    assert any("terminal" in line for line in records)
+
+    armed = await harvest.progress_finished_split_parents(db, dry_run=False, limit=5)
+    assert armed["parent_walks"] == 0
+    assert parent.status == "split"
+
+
+async def test_parent_walk_at_cap_splits_a_capped_child_further(db, monkeypatch):
+    parent = await _year_query(
+        db,
+        year=2025,
+        status="in_progress",
+        rows_seen=500,
+        rows_known=400,
+        site_total_results=763,
+        gap_size=363,
+        pages_enumerated=2,
+        cursor_json={"page": 2, "row_index": 0, "harvest_parent_walk": True},
+        query_key="search:reporter=SCMR|year=2025",
+        query_json={"reporter": "SCMR", "year": 2025},
+        priority=900,
+    )
+    child = _stuck(
+        2025,
+        "done",
+        reporter="SCMR",
+        parent_id=parent.id,
+        rows_seen=500,
+        rows_known=400,
+        site_total=800,
+        gap_size=400,
+    )
+    child.query_json = {"reporter": "SCMR", "year": 2025, "court": "SC"}
+    child.query_key = "search:reporter=SCMR|year=2025|court=SC"
+    db.add(child)
+    await db.commit()
+    search_map = {"fields": {"court": {"options": ["SC"]}, "keyword": {}}}
+    records, handler = _capture_harvest_logs()
+    try:
+        runner = _runner(db, monkeypatch, html="<p>capped page</p>", rows=[], total=763)
+        await runner.run_query(parent, search_map)
+    finally:
+        harvest.logger.removeHandler(handler)
+
+    assert parent.status == "split"
+    assert child.status == "split"
+    assert "further_splits=" in (parent.last_error or "")
+    assert "further_splits=0" not in (parent.last_error or "")
+    assert any("further_splits=" in line and "further_splits=0" not in line for line in records)
+    grandchildren = (
+        await db.execute(
+            select(PlsSearchHarvestQuery).where(PlsSearchHarvestQuery.parent_id == child.id)
+        )
+    ).scalars().all()
+    assert grandchildren
+    assert all(row.status == "pending" for row in grandchildren)
+    assert any(row.query_json.get("keyword") for row in grandchildren)
+
+
+async def test_parent_walk_resume_is_kept_when_the_walk_is_armed_again(db, monkeypatch):
+    parent = await _year_query(
+        db,
+        year=2017,
+        status="split",
+        rows_seen=500,
+        rows_known=418,
+        site_total_results=500,
+        gap_size=82,
+        pages_enumerated=6,
+        cursor_json={
+            "page": 1,
+            "row_index": 0,
+            "harvest_parent_walk_done": True,
+            "harvest_parent_walk_resume": {"page": 6, "rows_seen": 500},
+        },
+        query_key="search:reporter=PLD|year=2017",
+        query_json={"reporter": "PLD", "year": 2017},
+    )
+    harvest._arm_parent_walk(parent)
+    assert parent.cursor_json.get("page") == 6
+    assert parent.cursor_json.get("harvest_parent_walk") is True
+    assert "harvest_parent_walk_done" not in parent.cursor_json
+    assert parent.cursor_json.get("harvest_parent_walk_resume", {}).get("page") == 6
+    assert int(parent.pages_enumerated or 0) == 6
