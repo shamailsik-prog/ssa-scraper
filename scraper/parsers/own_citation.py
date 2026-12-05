@@ -18,11 +18,18 @@ from datetime import date
 from typing import List, Optional, Sequence
 
 from scraper.parsers.citation_extractor import extract_citations, normalise_citation
+from scraper.pls_search_harvest_core import CASE_NAME_CODE_PATTERN
 
 MISMATCH_REASON = "citation_year_case_id_mismatch"
 _YEAR_TOLERANCE = 1
+# Harvest CaseName codes are a 4-digit year, 1–8 court/journal letters (SC, HCAJK,
+# SCAJK, SCMR), then a serial. The extra leading 0 in 20009S102 is not in that
+# grammar; the 5-digit year is only so that typo still resolves to 2009.
+_COURT_LETTERS = r"[A-Za-z]{1,8}"
+if _COURT_LETTERS not in CASE_NAME_CODE_PATTERN:
+    raise RuntimeError("PLS CaseName court-code length changed; update own_citation")
 _CASE_ID_RE = re.compile(
-    r"(?:CaseName=)?(?P<digits>\d{4,5})(?P<court>[A-Za-z]{1,3})(?P<serial>\d{1,6})(?![0-9A-Za-z])",
+    rf"(?:CaseName=)?(?P<digits>\d{{4,5}})(?P<court>{_COURT_LETTERS})(?P<serial>\d{{1,6}})(?![0-9A-Za-z])",
     re.IGNORECASE,
 )
 
@@ -78,7 +85,7 @@ def case_id_from_source(case_id: Optional[str], source_url: Optional[str] = None
             continue
         match = _CASE_ID_RE.search(str(token))
         if match:
-            return f"{match.group('digits')}{match.group('court')}{match.group('serial')}"
+            return f"{match.group('digits')}{match.group('court').upper()}{match.group('serial')}"
     return None
 
 

@@ -20,12 +20,14 @@ from scraper.parsers.citation_extractor import extract_citations, normalise_cita
 from scraper.tasks.promotion import pls_own_citation
 from scraper.parsers.own_citation import (
     MISMATCH_REASON,
+    case_id_from_source,
     case_id_year_candidates,
     choose_own_citation,
     citation_reporter_year,
     citation_year_issues,
     judgment_year,
 )
+from scraper.pls_search_harvest_core import case_name_from_url
 
 BILQIS = (
     "P L 0 1997 Karachi 306\n"
@@ -126,6 +128,39 @@ def test_pls_extra_zero_case_id_is_not_corrected(citation, case_id):
     assert decision.review_reason is None
     assert decision.year == 2009
     assert citation_year_issues(canonical_citation=citation, stored_year=2009, case_id=case_id) == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://x/?CaseName=2023HCAJK1&Row=3",
+        "https://x/?CaseName=2023SCAJK1&Row=0",
+        "https://x/Login/ReferenceCaseLawSearch?CaseName=1991SCMR312",
+        "https://x/Login/ReferenceCaseLawSearch?CaseName=2022S472&Row=0",
+        "https://x/?CaseName=2025L8&bookName=undefined",
+    ],
+)
+def test_long_court_codes_use_the_harvester_case_name(url):
+    code = case_name_from_url(url)
+    assert code
+    assert case_id_from_source(None, url) == code
+    assert case_id_year_candidates(code) == [int(code[:4])]
+
+
+def test_long_court_code_still_flags_a_citation_decades_away():
+    assert citation_year_issues(
+        canonical_citation="PLD 1959 Lahore 566",
+        stored_year=1959,
+        case_id="1991SCMR312",
+    ) == ["citation_year_case_id_mismatch"]
+    decision = choose_own_citation(
+        metadata="PLD 1959 Lahore 566",
+        header=[],
+        case_id="2023HCAJK1",
+    )
+    assert decision.citation is None
+    assert decision.review_reason == MISMATCH_REASON
+    assert decision.year is None
 
 
 def test_promotion_uses_the_header_when_the_grid_citation_is_the_cited_case():
