@@ -78,6 +78,12 @@ from scraper.pls_search_harvest_core import (
     is_paused_harvest_error,
     parse_requeue_statuses,
     parse_requeue_years,
+    counts_reconcile_for_done,
+    children_all_finished,
+    attempts_exhausted_error,
+    PARENT_WALK_CURSOR_KEY,
+    PARENT_WALK_DONE_CURSOR_KEY,
+    normalise_reporter,
     DEFAULT_REPORTER_EARLIEST_YEAR,
     make_query_key,
     normalize_query_json,
@@ -178,8 +184,14 @@ async def seed_search_harvest_plan(
     *,
     dry_run: bool = False,
     search_map: Optional[Dict[str, Any]] = None,
+    historical_only: bool = False,
 ) -> Dict[str, Any]:
-    """Idempotently insert base (reporter × year) queries."""
+    """Idempotently insert base (reporter × year) queries.
+
+    ``PLS_EARLIEST_YEAR`` is the priority frontier, not a year cap. ``historical_only``
+    inserts just the years before that frontier, which is the pre-1990 backfill when
+    the frontier is 1990. Existing keys are left alone, including their priority.
+    """
     now = datetime.now(timezone.utc)
     current_year = now.year
     frontier = priority_frontier_year(int(settings.PLS_EARLIEST_YEAR or 0))
@@ -201,6 +213,8 @@ async def seed_search_harvest_plan(
             default_year=default_year,
         )
     )
+    if historical_only:
+        planned = [query for query in planned if int(query["year"]) < frontier]
     years = {int(query["year"]) for query in planned}
     existing = {
         r.query_key
@@ -221,12 +235,38 @@ async def seed_search_harvest_plan(
             )
         )
         existing.add(key)
+    summary = {
+        "reporters": len(reporters),
+        "years": len(years),
+        "frontier": frontier,
+        "historical_only": historical_only,
+    }
     if dry_run:
-        return {"would_insert": len(to_add), "reporters": len(reporters), "years": len(years)}
+        return {"would_insert": len(to_add), **summary}
     for row in to_add:
         db.add(row)
     await db.flush()
-    return {"inserted": len(to_add), "reporters": len(reporters), "years": len(years)}
+    return {"inserted": len(to_add), **summary}
+
+
+async def seed_historical_reporter_years(
+    db: AsyncSession,
+    *,
+    dry_run: bool = True,
+    search_map: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Insert reporter-year rows strictly before the priority frontier.
+
+    Production keeps ``PLS_EARLIEST_YEAR=1990``. That value decides which years
+    sort after the current band. It does not stop a pre-1990 row from being
+    inserted. A second run inserts nothing.
+    """
+    return await seed_search_harvest_plan(
+        db,
+        dry_run=dry_run,
+        search_map=search_map,
+        historical_only=True,
+    )
 
 
 GAPPED_REOPEN_LIMIT = 24
@@ -380,18 +420,17 @@ async def ensure_search_harvest_frontier(
 
     Done queries that still record a gap are reopened first, even when citation-only lookups are
     pending and even inside the cooldown, unless that gap was already marked unresolved. Missing
-    base reporter×year queries are inserted only when nothing structured is claimable. Then the
-    newest finished reporter×year searches are walked again from page 1. ``pending`` counts
-    structured rows only, so a citation backlog does not keep the caller off case-serial walk
-    once the reporter-year frontier is idle.
+    base reporter×year queries, including years before the priority frontier, are inserted on
+    every call. The current band being busy must not leave the pre-1990 rows unseeded. Finished
+    reporter×year searches are walked again from page 1 only when the current band has nothing
+    claimable. ``pending`` counts structured rows, historical ones included, so a historical
+    backlog does not start a case-serial walk. The reopen of finished current-band rows still
+    looks at the current band only.
     """
     reopened = await reopen_gapped_search_harvest_queries(db, reporter_shard=reporter_shard)
+    seeded = await seed_search_harvest_plan(db, dry_run=False)
+    inserted = int(seeded.get("inserted") or 0)
     current_pending = await _structured_pending_count(db, reporter_shard, current_band_only=True)
-    inserted = 0
-    if current_pending <= 0:
-        seeded = await seed_search_harvest_plan(db, dry_run=False)
-        inserted = int(seeded.get("inserted") or 0)
-        current_pending = await _structured_pending_count(db, reporter_shard, current_band_only=True)
     if current_pending <= 0:
         reopened += await reopen_finished_reporter_year_queries(db, reporter_shard=reporter_shard)
     pending = await _structured_pending_count(db, reporter_shard)
@@ -1419,7 +1458,18 @@ class SearchHarvestRunner:
             # new seen and finish gap 0 while the sample is still stored. An empty
             # read keeps the stored count. Both deltas roll back if the tick stops
             # mid-page.
-            if confirming_single_page and every_fresh_known and fresh_count != stored_rows_seen:
+            parent_walk = bool(cursor.get(PARENT_WALK_CURSOR_KEY))
+            if parent_walk:
+                # The parent was already counted when its keyword children ran.
+                # Count a row only when this walk has not seen it before, so a
+                # second pass cannot inflate rows_known up to the site total.
+                new_only = max(0, fresh_count - int(known_on_page))
+                if rereading:
+                    rows_counted, known_counted = 0, 0
+                else:
+                    rows_counted, known_counted = new_only, 0
+                    rows_seen += new_only
+            elif confirming_single_page and every_fresh_known and fresh_count != stored_rows_seen:
                 rows_seen = fresh_count
                 rows_counted = fresh_count - stored_rows_seen
                 known_counted = known_on_page - stored_rows_known
@@ -1699,13 +1749,70 @@ class SearchHarvestRunner:
                         bench_options=[str(o) for o in ((search_map.get("fields") or {}).get("bench") or {}).get("options") or []],
                         search_map=search_map,
                     )
+                    added = 0
                     if children:
-                        await self._enqueue_split_children(query_row, children, int(site_total or rows_seen), cap)
+                        added = await self._enqueue_split_children(query_row, children, int(site_total or rows_seen), cap)
+                    if cursor.get(PARENT_WALK_CURSOR_KEY):
+                        # The keyword children already exist. Do not mark the parent
+                        # done, and do not walk it again on the next tick.
+                        if counts_reconcile_for_done(
+                            site_total=site_total, rows_seen=rows_seen, rows_known=rows_known
+                        ):
+                            query_row.status = "done"
+                            query_row.last_error = None
+                            query_row.gap_size = 0
+                            query_row.cursor_json = cursor_reset_for_done(cursor)
+                            break
+                        if added:
+                            cursor.pop(PARENT_WALK_CURSOR_KEY, None)
+                            cursor[PARENT_WALK_DONE_CURSOR_KEY] = True
+                            query_row.cursor_json = dict(cursor)
+                            query_row.status = "split"
+                            query_row.split_reason = f"site_total={site_total} rows_seen={rows_seen} reached cap={cap}"
+                            break
+                        await self._stop_parent_walk_short(
+                            query_row,
+                            cursor,
+                            site_total=site_total,
+                            rows_seen=rows_seen,
+                            rows_known=rows_known,
+                            rows_unlinked=rows_unlinked,
+                            reason=(
+                                f"parent walk reached cap={cap} and added no new split; "
+                                f"rows_known={rows_known} site_total={site_total}"
+                            ),
+                        )
+                        break
+                    if children:
                         query_row.status = "split"
                         query_row.split_reason = f"site_total={site_total} rows_seen={rows_seen} reached cap={cap}"
                         break
                     query_row.status = "failed"
                     query_row.last_error = f"capped at {cap} results and no narrower dimension left to split on (exhausted); NOT complete"
+                    break
+                if (
+                    cursor.get(PARENT_WALK_CURSOR_KEY)
+                    and not nxt
+                    and not failure_page
+                    and not counts_reconcile_for_done(
+                        site_total=site_total, rows_seen=rows_seen, rows_known=rows_known
+                    )
+                    and not (
+                        int(rows_seen) == 0
+                        and (site_total is None or int(site_total) == 0 or zero_result_page)
+                    )
+                ):
+                    # One direct walk of the parent is finished and still short of
+                    # the site total. Soft-M2 must not mark that parent done.
+                    await self._stop_parent_walk_short(
+                        query_row,
+                        cursor,
+                        site_total=site_total,
+                        rows_seen=rows_seen,
+                        rows_known=rows_known,
+                        rows_unlinked=rows_unlinked,
+                        reason="parent walk finished short of site_total; not marked done",
+                    )
                     break
                 may_done, incomplete_reason = search_harvest_may_mark_done(
                     site_total=site_total,
@@ -1937,17 +2044,56 @@ class SearchHarvestRunner:
             f"{UNRESOLVED_LINKED_GAP_PREFIX}: {linked_unseen} row(s) still unmatched after detail fetch"
         )[:1000]
 
+    async def _stop_parent_walk_short(
+        self,
+        query_row: PlsSearchHarvestQuery,
+        cursor: Dict[str, Any],
+        *,
+        site_total: Optional[int],
+        rows_seen: int,
+        rows_known: int,
+        rows_unlinked: int,
+        reason: str,
+    ) -> None:
+        """Leave a parent walk that did not cover site_total. Do not mark it done.
+
+        A parent that already has children goes back to split so the claimer
+        does not walk it on every tick. A parent with no children stays failed
+        so the same cap path cannot spin. ``requeue --apply`` may arm one more walk.
+        """
+        cursor.pop(PARENT_WALK_CURSOR_KEY, None)
+        cursor[PARENT_WALK_DONE_CURSOR_KEY] = True
+        await self.db.flush()
+        found = (
+            await self.db.execute(
+                select(PlsSearchHarvestQuery.id).where(
+                    PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+                    PlsSearchHarvestQuery.parent_id == query_row.id,
+                ).limit(1)
+            )
+        ).first()
+        query_row.cursor_json = dict(cursor)
+        query_row.rows_seen = rows_seen
+        query_row.rows_known = rows_known
+        query_row.site_total_results = site_total
+        query_row.gap_size = compute_gap_size(
+            site_total, rows_known, rows_seen, rows_unlinked=rows_unlinked
+        )
+        query_row.status = "split" if found is not None else "failed"
+        query_row.last_error = reason[:1000]
+
     async def _enqueue_split_children(
         self,
         parent: PlsSearchHarvestQuery,
         children: List[Dict[str, Any]],
         site_total: int,
         cap: int,
-    ) -> None:
+    ) -> int:
         existing = {
             r.query_key
             for r in (await self.db.execute(select(PlsSearchHarvestQuery).where(PlsSearchHarvestQuery.source_name == SOURCE_NAME))).scalars().all()
         }
+        added = 0
         for child_json in children:
             key = make_query_key(child_json)
             if key in existing:
@@ -1964,6 +2110,8 @@ class SearchHarvestRunner:
                 )
             )
             existing.add(key)
+            added += 1
+        return added
 
 
 async def _slot_state(db: AsyncSession, slot: int) -> Optional[str]:
@@ -2069,7 +2217,9 @@ async def _run_search_harvest_locked(
         if query_key is None:
             # Reopen reporter-year work before claiming. Do not seed the plan here: seeding belongs
             # to the saturated-grid dispatcher, and a tick that only holds one slot must not insert
-            # the other slot's reporters.
+            # the other slot's reporters. A split parent whose children are all done is closed
+            # from the corpus count, or given one direct walk, before the claim.
+            await progress_finished_split_parents(db, dry_run=False, limit=2, slot=chosen)
             shard = chosen - 1
             await reopen_gapped_search_harvest_queries(db, reporter_shard=shard)
             if await _structured_pending_count(db, shard, current_band_only=True) <= 0:
@@ -2320,6 +2470,119 @@ def _mark_requeued(row: PlsSearchHarvestQuery) -> None:
     row.last_error = None
 
 
+def _arm_parent_walk(row: PlsSearchHarvestQuery) -> None:
+    """Queue one direct paged walk of a parent whose keyword children are finished.
+
+    Counts and site_total stay. The page cursor starts at 1 so the walk is not a
+    confirming reread of a short page. Lease attempts are cleared, including an
+    attempts-exhausted failure that would otherwise fail again before a fetch.
+    """
+    row.status = "pending"
+    cursor = _clear_lease_backoff(row.cursor_json)
+    cursor["page"] = 1
+    cursor["row_index"] = 0
+    cursor.pop("next_url", None)
+    cursor[PARENT_WALK_CURSOR_KEY] = True
+    cursor.pop(PARENT_WALK_DONE_CURSOR_KEY, None)
+    row.cursor_json = cursor
+    row.pages_enumerated = 0
+    row.last_error = None
+
+
+def _close_parent_from_coverage(row: PlsSearchHarvestQuery, covered: int) -> None:
+    """Mark a split parent done from the corpus count. Children are kept.
+
+    rows_seen is set equal to rows_known so the #408 reconciliation check passes,
+    and only when ``covered`` is at least site_total.
+    """
+    row.status = "done"
+    row.rows_seen = int(covered)
+    row.rows_known = int(covered)
+    row.gap_size = 0
+    row.last_error = None
+    row.cursor_json = cursor_reset_for_done(dict(row.cursor_json or {}))
+
+
+async def count_primary_pls_citations(
+    db: AsyncSession,
+    *,
+    reporter: str,
+    year: int,
+) -> int:
+    """Distinct primary citations of this reporter and year on PakistanLawSite judgments.
+
+    A child's rows_known sum is not coverage: keyword slices overlap. The judgment's
+    own citation is the one promotion marks primary. In-text citations of other
+    cases, and judgments from any other source, are not counted.
+    """
+    target = normalise_reporter(reporter)
+    if not target:
+        return 0
+    reporter_sql = func.upper(
+        func.regexp_replace(func.coalesce(Citation.reporter, ""), "[[:space:].]", "", "g")
+    )
+    stmt = (
+        select(func.count(func.distinct(Citation.citation_string)))
+        .select_from(Citation)
+        .join(Judgment, Judgment.id == Citation.judgment_id)
+        .where(
+            Judgment.source_name == SOURCE_NAME,
+            Citation.is_primary.is_(True),
+            Citation.year == int(year),
+            reporter_sql == target,
+        )
+    )
+    return int((await db.execute(stmt)).scalar() or 0)
+
+
+async def _apply_finished_split_parent(
+    db: AsyncSession,
+    parent: PlsSearchHarvestQuery,
+    kids: List[PlsSearchHarvestQuery],
+    *,
+    dry_run: bool,
+    force: bool,
+) -> str:
+    """Close a split parent whose children are all done, or arm one parent walk.
+
+    Returns ``closed``, ``walk``, or ``kept``. ``kept`` means a child is still
+    open, or an automatic pass already walked this parent and the corpus still
+    does not cover site_total. ``force`` is the operator requeue: it arms another
+    walk even after ``harvest_parent_walk_done``.
+    """
+    if not children_all_finished(kid.status for kid in kids):
+        return "kept"
+    site_total = parent.site_total_results
+    if counts_reconcile_for_done(
+        site_total=site_total,
+        rows_seen=int(parent.rows_seen or 0),
+        rows_known=int(parent.rows_known or 0),
+    ):
+        if not dry_run:
+            parent.status = "done"
+            parent.gap_size = 0
+            parent.last_error = None
+            parent.cursor_json = cursor_reset_for_done(dict(parent.cursor_json or {}))
+        return "closed"
+    year = _query_year(parent.query_json)
+    reporter = str((parent.query_json or {}).get("reporter") or "")
+    covered = 0
+    if year is not None and reporter and site_total is not None:
+        covered = await count_primary_pls_citations(db, reporter=reporter, year=year)
+        if covered >= int(site_total):
+            if not dry_run:
+                _close_parent_from_coverage(parent, covered)
+            return "closed"
+    cursor = dict(parent.cursor_json or {})
+    if not force and cursor.get(PARENT_WALK_DONE_CURSOR_KEY):
+        return "kept"
+    if (parent.status or "").lower() == "pending" and cursor.get(PARENT_WALK_CURSOR_KEY):
+        return "kept"
+    if not dry_run:
+        _arm_parent_walk(parent)
+    return "walk"
+
+
 def _mark_resplit(row: PlsSearchHarvestQuery) -> None:
     """A split parent with no children is searched again so the harvest can split it. It is not marked done."""
     row.status = "pending"
@@ -2348,12 +2611,17 @@ async def requeue_reporter_year_queries(
 ) -> Dict[str, Any]:
     """Put stuck reporter-year ledger rows back on the queue.
 
-    Failed and paused rows resume with their fetched counts intact. A split parent
-    keeps every child. Children that are failed, paused, or in progress are queued
-    again. A split parent with no children is returned to pending so the next tick
-    can split it. Nothing is marked done here: a done mark still requires the
-    fetched count to reconcile with the known count, which this command does not decide.
-    Running it twice does not queue a row that is already pending without a backoff.
+    Failed and paused rows resume with their fetched counts intact. An
+    attempts-exhausted failure (the lease reclaim, or a cap with nothing left to
+    split on) is queued as one direct parent walk so the next tick fetches before
+    it can fail again. A split parent keeps every child. Children that are failed,
+    paused, or in progress are queued again. When every child is done or skipped
+    and the parent still has a gap, the parent is marked done only if the distinct
+    primary PakistanLawSite citations for that reporter and year cover site_total.
+    Otherwise one direct walk of the parent is queued. A split parent with no
+    children is returned to pending so the next tick can split it. A done mark
+    still requires the fetched count to reconcile with the known count. Running
+    it twice does not queue a row that is already pending without a backoff.
     """
     wanted = parse_requeue_statuses(statuses)
     year_set = parse_requeue_years(years)
@@ -2415,6 +2683,8 @@ async def requeue_reporter_year_queries(
     children_requeued = 0
     resplit = 0
     split_kept = 0
+    parents_closed = 0
+    parent_walks = 0
     unchanged = 0
     keys: List[str] = []
     touched: Set[Any] = set()
@@ -2429,12 +2699,16 @@ async def requeue_reporter_year_queries(
             return
         touched.add(row.id)
         keys.append(row.query_key)
+        exhausted = attempts_exhausted_error(row.last_error)
         if child:
             children_requeued += 1
         else:
             requeued += 1
         if not dry_run:
-            _mark_requeued(row)
+            if exhausted and not row.parent_id:
+                _arm_parent_walk(row)
+            else:
+                _mark_requeued(row)
 
     for parent in split_parents:
         kids = children_by_parent.get(parent.id) or []
@@ -2444,6 +2718,17 @@ async def requeue_reporter_year_queries(
             keys.append(parent.query_key)
             if not dry_run:
                 _mark_resplit(parent)
+            continue
+        if children_all_finished(kid.status for kid in kids):
+            action = await _apply_finished_split_parent(db, parent, kids, dry_run=dry_run, force=True)
+            if action == "closed":
+                parents_closed += 1
+                keys.append(parent.query_key)
+            elif action == "walk":
+                parent_walks += 1
+                keys.append(parent.query_key)
+            else:
+                split_kept += 1
             continue
         split_kept += 1
         for kid in kids:
@@ -2462,7 +2747,7 @@ async def requeue_reporter_year_queries(
             continue
         _queue(row, child=bool(row.parent_id))
 
-    if not dry_run and (requeued or children_requeued or resplit):
+    if not dry_run and (requeued or children_requeued or resplit or parents_closed or parent_walks):
         await db.flush()
     return {
         "dry_run": dry_run,
@@ -2471,9 +2756,59 @@ async def requeue_reporter_year_queries(
         "children_requeued": children_requeued,
         "resplit": resplit,
         "split_kept": split_kept,
+        "parents_closed": parents_closed,
+        "parent_walks": parent_walks,
         "unchanged": unchanged,
         "query_keys": keys[:50],
     }
+
+
+async def progress_finished_split_parents(
+    db: AsyncSession,
+    *,
+    dry_run: bool = False,
+    limit: int = 2,
+    slot: Optional[int] = None,
+) -> Dict[str, int]:
+    """Close or walk split parents whose keyword children are all done.
+
+    One automatic pass. A parent that already finished its walk stays split
+    until an operator requeue forces another walk, or until the primary-citation
+    count covers site_total.
+    """
+    reporter_text = PlsSearchHarvestQuery.query_json["reporter"].astext
+    stmt = select(PlsSearchHarvestQuery).where(
+        PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+        PlsSearchHarvestQuery.status == "split",
+        reporter_text.is_not(None),
+        reporter_text != "",
+    )
+    if slot in SEARCH_HARVEST_SLOTS:
+        stmt = stmt.where(_share_filter(int(slot)))
+    parents = (await db.execute(stmt.limit(20))).scalars().all()
+    closed = 0
+    walks = 0
+    for parent in parents:
+        if closed + walks >= limit:
+            break
+        kids = (
+            await db.execute(
+                select(PlsSearchHarvestQuery).where(
+                    PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+                    PlsSearchHarvestQuery.parent_id == parent.id,
+                )
+            )
+        ).scalars().all()
+        if not kids:
+            continue
+        action = await _apply_finished_split_parent(db, parent, kids, dry_run=dry_run, force=False)
+        if action == "closed":
+            closed += 1
+        elif action == "walk":
+            walks += 1
+    if not dry_run and (closed or walks):
+        await db.flush()
+    return {"parents_closed": closed, "parent_walks": walks}
 
 
 def cli_requeue(argv: Optional[List[str]] = None) -> int:
@@ -2497,6 +2832,32 @@ def cli_requeue(argv: Optional[List[str]] = None) -> int:
                 reporters=args.reporter or None,
                 dry_run=dry_run,
             )
+            if not dry_run:
+                await db.commit()
+            return out
+
+    print(json.dumps(run_async(_run()), indent=2))
+    return 0
+
+
+def cli_seed_historical(argv: Optional[List[str]] = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Insert pre-frontier PLS reporter-year rows at the low priority. "
+            "PLS_EARLIEST_YEAR is that frontier (1990 in production), not a year cap. "
+            "Dry-run unless --apply."
+        )
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Count only (this is the default)")
+    parser.add_argument("--apply", action="store_true", help="Insert the missing rows and commit")
+    args = parser.parse_args(argv)
+    dry_run = not (args.apply and not args.dry_run)
+
+    async def _run():
+        async with SessionLocal() as db:
+            out = await seed_historical_reporter_years(db, dry_run=dry_run)
             if not dry_run:
                 await db.commit()
             return out

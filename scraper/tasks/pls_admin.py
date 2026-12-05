@@ -40,10 +40,23 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "Requeue stuck reporter-year harvest rows. "
             "paused means status paused, or pending/in_progress whose last_error is a "
-            "login, pacing, or memory pause. A split parent is kept; its children are "
-            "queued again, and a split with no children is searched again. Dry-run unless --apply."
+            "login, pacing, or memory pause. A split parent whose children are all done "
+            "is closed when primary citations cover site_total, otherwise walked once. "
+            "Other split parents are kept and their unfinished children are queued again. "
+            "A split with no children is searched again. Attempts-exhausted failures are "
+            "included and walked once. Dry-run unless --apply."
         ),
     )
+    historical = sub.add_parser(
+        "seed-historical",
+        help=(
+            "Insert reporter-year rows before the PLS_EARLIEST_YEAR priority frontier "
+            "(1990 in production). That setting does not cap the range. "
+            "Dry-run unless --apply. Idempotent."
+        ),
+    )
+    historical.add_argument("--dry-run", action="store_true", help="Count only (this is the default)")
+    historical.add_argument("--apply", action="store_true", help="Insert the missing rows and commit")
     requeue.add_argument("--status", required=True, help="Comma list: failed, paused, pending, split")
     requeue.add_argument("--years", required=True, help="Year or span, for example 2017-2026")
     requeue.add_argument("--reporter", default="", help="Optional comma list of reporters")
@@ -298,6 +311,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.apply:
             requeue_argv.append("--apply")
         return cli_requeue(requeue_argv)
+    if args.command == "seed-historical":
+        from scraper.tasks.pls_search_harvest import cli_seed_historical
+
+        seed_argv: list[str] = []
+        if args.dry_run:
+            seed_argv.append("--dry-run")
+        if args.apply:
+            seed_argv.append("--apply")
+        return cli_seed_historical(seed_argv)
     if args.command == "search-harvest-plan":
         from scraper.tasks.pls_search_harvest import cli_plan
 
