@@ -165,7 +165,7 @@ async def test_pls_staging_requests_promotion(db, login_source, monkeypatch):
     monkeypatch.setattr(pakistanlawsite, "request_promotion_after_commit", lambda session, source_name: requested.append(source_name))
     await _activate(db, login_source)
     citation, title = "PLD 2024 SC 902", "Chain promotion request"
-    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2006K902&&court= &&Row=0 &&bookName=undefined"
+    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2024K902&&court= &&Row=0 &&bookName=undefined"
     modal_text = _modal_full_judgment_text(citation, title)
     pipeline = PakistanLawSitePipeline(db, login_source, browser_factory=BrowserScript().factory(), sleep=_nosleep)
     result = await pipeline.preserve_and_extract(

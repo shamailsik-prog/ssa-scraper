@@ -32,7 +32,7 @@ async def test_pls_judgment_with_a_scanned_pdf_is_staged_without_ocr(db, login_s
     _forbid_ocr(monkeypatch)
     await _activate(db, login_source)
     citation, title = "PLD 2024 SC 902", "Scanned attachment"
-    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2006K902"
+    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2024K902"
     pipeline = PakistanLawSitePipeline(db, login_source, browser_factory=BrowserScript().factory(), sleep=_nosleep)
     pdf = scanned_pdf_bytes()
 
@@ -57,7 +57,7 @@ async def test_typed_judgment_text_is_kept_when_the_attached_pdf_is_scanned(db, 
     _forbid_ocr(monkeypatch)
     await _activate(db, login_source)
     citation, title = "PLD 2024 SC 903", "Typed modal, scanned attachment"
-    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2006K903"
+    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2024K903"
     modal_text = _modal_full_judgment_text(citation, title)
     pipeline = PakistanLawSitePipeline(db, login_source, browser_factory=BrowserScript().factory(), sleep=_nosleep)
     pdf = scanned_pdf_bytes()

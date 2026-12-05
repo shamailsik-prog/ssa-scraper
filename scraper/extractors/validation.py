@@ -19,6 +19,7 @@ from scraper.fetchers import canonical_text_hash
 from scraper.parsers.bench_parser import bench_type_for_size, normalise_judge_name
 from scraper.config import settings
 from scraper.parsers.citation_extractor import extract_citations, normalise_citation
+from scraper.parsers.own_citation import citation_reporter_year
 from scraper.parsers.statute_parser import is_tariff_schedule_section
 from scraper.unreported import SOURCE_COURT_CODE, court_website_unreported_enabled, unreported_hold_reason
 
@@ -207,7 +208,8 @@ def reconcile_judgment(
         elif cand:
             conflicts.append({"field": "decision_date", "ai": cand.isoformat(), "reason": "absent from raw evidence"})
 
-    # year plausibility and agreement with citation
+    # year is the primary citation's reporter year. A later citation is a case this
+    # judgment cites (PLD 1949 inside 1993 CLC 1580) and must not keep that year.
     year = out.get("year")
     if ai and ai.get("year") and not year:
         y = int(ai["year"])
@@ -217,8 +219,14 @@ def reconcile_judgment(
             year = y
         else:
             conflicts.append({"field": "year", "ai": y, "reason": "not supported by citation or raw"})
-    if year and cits:
-        cit_years = [int(m.group(0)) for c in cits for m in [re.search(r"\b(19|20)\d{2}\b", c)] if m]
+    primary_year = citation_reporter_year(cits[0]) if cits else None
+    if primary_year:
+        # The citation year is the stored year. A stale year taken from a cited
+        # case is replaced here. Recording that as an error dropped confidence
+        # and quarantined judgments whose grid citation was already right.
+        year = primary_year
+    elif year and cits:
+        cit_years = [int(m.group(0)) for c in cits[:1] for m in [re.search(r"\b(19|20)\d{2}\b", c)] if m]
         if cit_years and year not in cit_years:
             errors.append(f"year {year} disagrees with citation year {cit_years[0]}")
             year = cit_years[0]

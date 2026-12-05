@@ -1104,7 +1104,7 @@ async def test_pipeline_extracts_archivedpatient_grid_rows_without_search_form(d
     monkeypatch.setattr(settings, "PLS_EARLIEST_YEAR", 0)
     await _activate(db, login_source)
     parsed = urlsplit(settings.PLS_SEARCH_URL)
-    expected_detail_url = f"{parsed.scheme}://{parsed.netloc}/Login/ReferenceCaseLawSearch?CaseName=2006K247&&court= &&Row=0 &&bookName=undefined"
+    expected_detail_url = f"{parsed.scheme}://{parsed.netloc}/Login/ReferenceCaseLawSearch?CaseName=2024K247&&court= &&Row=0 &&bookName=undefined"
     sc = BrowserScript()
     sc.page(
         ("goto", settings.PLS_SEARCH_URL),
@@ -1118,7 +1118,7 @@ async def test_pipeline_extracts_archivedpatient_grid_rows_without_search_form(d
               <td>PLD 2024 SC 247</td>
               <td>Alpha versus State</td>
               <td>Supreme Court</td>
-              <td><input type="button" casetypeid="2006K247" class="btn btn-success courtWiseSearchBtn" value="Read"></td>
+              <td><input type="button" casetypeid="2024K247" class="btn btn-success courtWiseSearchBtn" value="Read"></td>
             </tr>
           </tbody>
         </table></body></html>
@@ -1144,7 +1144,7 @@ async def test_pipeline_uses_case_description_modal_text_and_pins_deterministic_
     await _activate(db, login_source)
     citation = "PLD 2024 SC 777"
     title = "Modal versus Headnote"
-    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2006K777&&court= &&Row=0 &&bookName=undefined"
+    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2024K777&&court= &&Row=0 &&bookName=undefined"
     sc = BrowserScript()
     sc.page(
         ("goto", settings.PLS_SEARCH_URL),
@@ -1184,7 +1184,7 @@ async def test_pipeline_marks_notes_only_reference_case_as_headnote_and_promotio
     await _activate(db, login_source)
     citation = "PLD 2024 SC 778"
     title = "Notes Only Case"
-    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2006K778&&court= &&Row=0 &&bookName=undefined"
+    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2024K778&&court= &&Row=0 &&bookName=undefined"
     sc = BrowserScript()
     sc.page(
         ("goto", settings.PLS_SEARCH_URL),
@@ -1220,7 +1220,7 @@ async def test_preserve_and_extract_uses_modal_text_identity_to_upgrade_headnote
     await _activate(db, login_source)
     citation = "PLD 2024 SC 901"
     title = "Upgrade from modal body"
-    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2006K901&&court= &&Row=0 &&bookName=undefined"
+    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2024K901&&court= &&Row=0 &&bookName=undefined"
     page_html = _notes_only_detail_html(citation, title)
     modal_text = _modal_full_judgment_text(citation, title)
     pipeline = PakistanLawSitePipeline(db, login_source, browser_factory=BrowserScript().factory(), sleep=_nosleep)

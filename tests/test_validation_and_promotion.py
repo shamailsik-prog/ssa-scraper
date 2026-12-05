@@ -711,7 +711,7 @@ async def test_promotion_blocks_judgment_stub_markers(
 
 
 async def test_promotion_accepts_long_judgment_with_incidental_chrome_crumbs(db, login_source):
-    url = REFERENCE_CASE_URL
+    url = REFERENCE_CASE_URL.replace("CaseName=2006K247", "CaseName=2024K247")
     prov = await record_provenance(
         db,
         source=login_source,
@@ -970,7 +970,7 @@ async def test_promotion_blocks_headnote_document_type_for_full_judgment(db, sou
 
 async def test_promotion_upgrades_existing_pakistanlawsite_headnote_judgment_with_full_judgment(db, login_source):
     citation = "PLD 2024 SC 901"
-    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2006K901&&court= &&Row=0 &&bookName=undefined"
+    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2024K901&&court= &&Row=0 &&bookName=undefined"
     existing = Judgment(
         canonical_citation=citation,
         case_title="Digest row",
@@ -1023,7 +1023,7 @@ async def test_promotion_upgrades_existing_pakistanlawsite_headnote_judgment_wit
 
 async def test_promotion_upgrades_incomplete_pakistanlawsite_judgment_with_fuller_text(db, login_source):
     citation = "PLD 2024 SC 902"
-    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2006K902"
+    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2024K902"
     existing = Judgment(
         canonical_citation=citation,
         case_title="Thin first pass",
@@ -1082,7 +1082,7 @@ async def test_promotion_strips_modal_chrome_before_persisting_full_text(db, log
         "Citation Name: PLD 2024 SC 915\nMuhammad Akram versus The State\nBefore Qazi Faez Isa, CJ\nJUDGMENT\n"
         "The appellant was convicted under section 302(b) of the Pakistan Penal Code, 1860."
     )
-    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2006K915"
+    detail_url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=2024K915"
     prov = await record_provenance(
         db,
         source=login_source,

@@ -28,6 +28,7 @@ from scraper.parsers.citation_extractor import (
     score_confidence,
 )
 from scraper.parsers.case_metadata import judgment_caption_slice
+from scraper.parsers.own_citation import case_id_from_source, choose_own_citation, citation_agrees_with_case_id
 from scraper.parsers.statute_parser import (
     detect_statute_name,
     listed_title_supported_by_text,
@@ -207,19 +208,29 @@ def extract_judgment_deterministic(*, html: Optional[str], text: Optional[str], 
         else:
             cited.append(norm)
     hint = source_meta.get("citation")
-    if hint:
-        hn = normalise_citation(hint)
-        if hn and hn not in own:
-            own.insert(0, hn)
-            evidence.setdefault("citations", f"result row: {hint}")
-        elif hn and own[0] != hn:
-            # the result row names this judgment's own citation: it leads even when a cited case came first
-            own.remove(hn)
-            own.insert(0, hn)
-        if hn in cit_end:
-            # the court bracket follows the judgment's own citation, not whichever citation came first
-            own_end = cit_end[hn]
-    cited =[c for c in dict.fromkeys(cited) if c not in own]
+    case_id = case_id_from_source(source_meta.get("case_id"), source_meta.get("url"))
+    # Header cites only. The result-list citation leads when it agrees with the case id.
+    # A body cite such as PLD 1959 Lah 566 is never the judgment's own citation.
+    decision = choose_own_citation(metadata=hint, header=own, case_id=case_id)
+    if decision.review_reason:
+        cited.extend(own)
+        own = []
+        evidence["citation_review"] = decision.review_reason
+    elif decision.citation:
+        dropped = [
+            item
+            for item in own
+            if item != decision.citation and citation_agrees_with_case_id(item, case_id) is False
+        ]
+        cited.extend(dropped)
+        own = [decision.citation] + [item for item in own if item != decision.citation and item not in dropped]
+        if decision.citation in cit_end:
+            own_end = cit_end[decision.citation]
+        evidence["citations"] = decision.citation
+    else:
+        cited.extend(own)
+        own = []
+    cited = [c for c in dict.fromkeys(cited) if c not in own]
     bench = parse_bench(raw_text)
     if bench.evidence:
         evidence["judge_names"] = bench.evidence
@@ -238,16 +249,17 @@ def extract_judgment_deterministic(*, html: Optional[str], text: Optional[str], 
         text=raw_text,
     )
     hint_court = None
-    if not court and not india_locked and hint:
-        # the result row's own citation names its court ("2025 SHC KHI 608", "PLD 2025 SC 1"); a case the
-        # judgment cites must not decide it
-        hint_hits = extract_citations(hint)
+    court_citation = (own[0] if own else None) or ""
+    if not court and not india_locked and court_citation:
+        # the judgment's own citation names its court ("2025 SHC KHI 608", "PLD 1997 Karachi 306");
+        # a case the judgment cites must not decide it
+        hint_hits = extract_citations(court_citation)
         hint_court = hint_hits[0].get("court") if hint_hits else None
     if court:
         evidence["court"] = f"result row: {court}"
     elif hint_court:
         court = hint_court
-        evidence["court"] = f"result row: {hint}"
+        evidence["court"] = court_citation
     from scraper.config import settings
     from scraper.parsers.pls_court_resolution import is_default_supreme_court_of_pakistan, resolve_pls_court
 
@@ -267,7 +279,9 @@ def extract_judgment_deterministic(*, html: Optional[str], text: Optional[str], 
         if court:
             evidence["court"] = raw_text[own_end : own_end + 80].strip()
     if not court and not india_locked:
-        for c in cits[:3]:
+        for c in cits:
+            if c["span"][0] >= caption_end:
+                continue
             if c.get("court"):
                 court = c["court"]
                 evidence["court"] = c["raw"]
@@ -280,22 +294,12 @@ def extract_judgment_deterministic(*, html: Optional[str], text: Optional[str], 
     ddate, dev = decision_date_from_text(raw_text)
     if dev:
         evidence["decision_date"] = dev
-    year = None
-    if hint:
-        # The grid row's own citation is the judgment's identity; its year is the year. Taking the year
-        # of the first citation found in the page text instead picked up cited cases and page chrome
-        # ("year 2026 disagrees with citation year 1980") and quarantined ~200 good judgments.
-        hint_hits = extract_citations(hint)
-        if hint_hits and hint_hits[0].get("year"):
-            year = hint_hits[0]["year"]
-            evidence["year"] = f"result row: {hint}"
-    if year is None:
-        for c in cits[:3]:
-            if c.get("year"):
-                year = c["year"]
-                evidence["year"] = c["raw"]
-                break
-    if year is None and ddate:
+    # Reporter year of the judgment's own citation. A cited case (PLD 1949 inside a
+    # 1993 CLC judgment) and the decision date do not supply this year.
+    year = decision.year if decision.citation else None
+    if year is not None:
+        evidence["year"] = decision.citation or str(year)
+    elif ddate and not decision.review_reason:
         year = ddate.year
         evidence["year"] = dev or str(ddate)
     statutes = []
