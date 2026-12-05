@@ -656,12 +656,20 @@ class GoogleDriveAdapter(ArchiveAdapter):
         return ids
 
     def move_key(self, src_key: str, dest_key: str) -> None:
-        """Move every Drive file at ``src_key`` into the canonical folder for ``dest_key``."""
+        """Move every Drive file at ``src_key`` into the canonical folder for ``dest_key``.
+
+        If the source path is already empty and the destination file sits in its canonical
+        folder, an earlier run finished the Drive move before the ledger commit. That call
+        succeeds without moving the file again.
+        """
         ids = self.file_ids_for_key(src_key)
-        if not ids:
-            raise ArchiveError(f"missing {src_key}")
         dest = self._key(dest_key)
-        folder, _, _name = dest.rpartition("/")
+        folder, _, name = dest.rpartition("/")
+        if not ids:
+            parent = self._folder_for(folder, create=False)
+            if parent and self._files_named(parent, name):
+                return
+            raise ArchiveError(f"missing {src_key}")
         parent = self._folder_for(folder, create=True)
         if not parent:
             raise ArchiveError(f"no folder for {dest_key}")

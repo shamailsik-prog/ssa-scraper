@@ -14,7 +14,8 @@ Archive mirror and reconcile_storage (Section 9 / 9A; Amendment §12, §19).
   key is a MISMATCH, never an overwrite.
 * Quarantined statutes and judgments (document_quarantine) are not uploaded. A reconcile step
   logs already-mirrored copies that would move under ``_hidden/`` and moves them only when
-  ARCHIVE_QUARANTINE_RECONCILE_APPLY is set. Nothing is deleted.
+  ARCHIVE_QUARANTINE_RECONCILE_APPLY is set. An apply run is bounded by the reconcile batch
+  and deadline, and commits each completed move. Nothing is deleted.
 * Per-target failure isolation: one target failing never stops the others.
 * Login-session rows are mirrored only when both the deployment flag and the target flag allow.
 """
@@ -1147,19 +1148,27 @@ class ArchiveMirror:
         found = {row.id: row for row in list(judgment_rows) + statute_rows}
         return [found[key] for key in sorted(found, key=lambda item: found[item].object_key)]
 
-    async def reconcile_quarantine(self) -> Dict[str, Any]:
+    async def reconcile_quarantine(self, limit: Optional[int] = None) -> Dict[str, Any]:
         """Log quarantined Drive objects that should move under ``_hidden/``.
 
         Moving happens only when ARCHIVE_QUARANTINE_RECONCILE_APPLY is true. The default is a
-        dry-run. Files are moved, never deleted.
+        dry-run. Files are moved, never deleted. One run handles at most ``limit`` objects per
+        target (RECONCILE_BATCH_SIZE when ``limit`` is omitted) and stops when the reconcile
+        deadline has passed. Each completed move is flushed and, when the caller set
+        commit_progress, committed before the next move, so a killed worker resumes from the
+        ledger keys that are still outside ``_hidden/``.
         """
         apply = bool(settings.ARCHIVE_QUARANTINE_RECONCILE_APPLY)
-        report: Dict[str, Any] = {"apply": apply, "would_move": [], "moved": [], "errors": []}
+        cap = settings.RECONCILE_BATCH_SIZE if limit is None else int(limit)
+        report: Dict[str, Any] = {"apply": apply, "would_move": [], "moved": [], "errors": [], "deferred": 0}
         for target in await self.targets(for_reconcile=True):
             if target.target_type != "google_drive":
                 continue
             rows = await self._quarantined_mirrored_objects(target)
             if not rows:
+                continue
+            if self._time_up():
+                report["deferred"] += len(rows)
                 continue
             adapter = None
             if apply:
@@ -1169,10 +1178,15 @@ class ArchiveMirror:
                     report["errors"].append({"target": target.name, "error": str(exc)[:300]})
                     logger.warning("archive quarantine reconcile: %s adapter failed: %s", target.name, exc)
                     continue
-            for obj in rows:
+            handled = 0
+            for index, obj in enumerate(rows):
+                if self._time_up() or handled >= cap:
+                    report["deferred"] += len(rows) - index
+                    break
                 dest = hidden_object_key(obj.object_key)
                 if dest == obj.object_key:
                     continue
+                handled += 1
                 entry = {"target": target.name, "from": obj.object_key, "to": dest}
                 if not apply or adapter is None:
                     logger.info("archive quarantine reconcile dry-run: would move %s -> %s on %s", obj.object_key, dest, target.name)
@@ -1196,6 +1210,8 @@ class ArchiveMirror:
                 obj.object_key = dest
                 report["moved"].append(entry)
                 logger.info("archive quarantine reconcile moved %s -> %s on %s", entry["from"], dest, target.name)
+                await self.db.flush()
+                await self._checkpoint()
             await self.db.flush()
         return report
 
@@ -1206,7 +1222,7 @@ class ArchiveMirror:
         it at the idle-in-transaction limit before it finished, and while it ran it held the target row the
         mirror updates, so Drive copies stopped (11 October 2026). With `limit`, a deadline and commit_progress
         a run checks a bounded slice and commits as it goes; the next run carries on from the oldest checks."""
-        report: Dict[str, Any] = {"_quarantine": await self.reconcile_quarantine()}
+        report: Dict[str, Any] = {"_quarantine": await self.reconcile_quarantine(limit=limit)}
         for t in await self.targets(for_reconcile=True):
             rep = {"checked": 0, "ok": 0, "missing": 0, "mismatch": 0, "error": None}
             if self._time_up():

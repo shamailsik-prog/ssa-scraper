@@ -358,6 +358,26 @@ def test_move_key_hides_a_file_that_lives_only_in_the_newer_duplicate():
 
 
 @pytest.mark.no_db
+def test_move_key_resumes_when_the_file_is_already_under_hidden():
+    """A crashed run can move the Drive file before the ledger commit. The next attempt must succeed."""
+    service = _Service("ROOT")
+    files = service.files()
+    hidden = _add_folder(files, "ROOT", "_hidden", "2024-01-01T00:00:00.000Z", "hidden")
+    citations = _add_folder(files, hidden, "Citations", "2024-01-01T00:00:01.000Z", "citations")
+    scmr = _add_folder(files, citations, "SCMR", "2024-01-01T00:00:02.000Z", "scmr")
+    year = _add_folder(files, scmr, "1990", "2024-01-01T00:00:03.000Z", "year")
+    case = _add_folder(files, year, "CASE", "2024-01-01T00:00:04.000Z", "case")
+    _add_file(files, case, "judgment.txt", "abc", "file-1")
+    adapter = _adapter(service)
+    src = "Citations/SCMR/1990/CASE/judgment.txt"
+    dest = "_hidden/Citations/SCMR/1990/CASE/judgment.txt"
+    adapter.move_key(src, dest)
+    assert files.items["file-1"]["parents"] == [case]
+    assert not any(method == "update" for method, _ in files.calls)
+    assert not any(method == "delete" for method, _ in files.calls)
+
+
+@pytest.mark.no_db
 def test_dedupe_plan_lists_groups_and_does_not_move_until_apply(capsys):
     from scraper.storage import adapters as adapter_mod
     from scraper.storage.drive_dedupe import main
@@ -627,3 +647,87 @@ async def test_reconcile_quarantine_dry_run_logs_and_apply_moves(db, monkeypatch
     assert again["would_move"] == []
     assert again["moved"] == []
     assert box["moves"] == [(key, f"_hidden/{key}"), (statute_key, f"_hidden/{statute_key}")]
+
+
+async def _quarantined_object(db, target: ArchiveTarget, citation: str, year: int) -> ArchiveObject:
+    judgment = await _judgment(db, citation, "SCMR", year)
+    db.add(DocumentQuarantine(doc_type="judgment", doc_id=judgment.id, reason="bad document", run_id="audit"))
+    slug = citation.replace(" ", "_")
+    obj = ArchiveObject(
+        target_id=target.id,
+        object_key=f"Citations/SCMR/{year}/{slug}/judgment.txt",
+        content_hash=hashlib.sha256(citation.encode()).hexdigest(),
+        byte_size=4,
+        document_kind="text",
+        judgment_id=judgment.id,
+        access_method="public",
+        status="written",
+    )
+    db.add(obj)
+    await db.flush()
+    return obj
+
+
+async def test_quarantine_apply_commits_each_move_and_honors_the_batch(db, monkeypatch):
+    monkeypatch.setattr(settings, "ARCHIVE_QUARANTINE_RECONCILE_APPLY", True)
+    target = ArchiveTarget(name="drive", target_type="google_drive", root_path="")
+    db.add(target)
+    await db.flush()
+    rows = [
+        await _quarantined_object(db, target, f"SCMR {1990 + n} SC 1", 1990 + n)
+        for n in range(3)
+    ]
+    box: dict = {}
+    commits: list[list[str]] = []
+    moves_seen_commits: list[int] = []
+    real_commit = db.commit
+
+    async def spy_commit():
+        commits.append(sorted(row.object_key for row in rows))
+        await real_commit()
+
+    monkeypatch.setattr(db, "commit", spy_commit)
+
+    class _Aware(_Recording):
+        def move_key(self, src, dest):
+            moves_seen_commits.append(len(commits))
+            super().move_key(src, dest)
+
+    def factory(target_type, config):
+        box["opened"] = box.get("opened", 0) + 1
+        return _Aware(box.setdefault("puts", []), box.setdefault("moves", []))
+
+    mirror = ArchiveMirror(db, adapter_factory=factory, commit_progress=True)
+    report = await mirror.reconcile_quarantine(limit=2)
+    assert len(report["moved"]) == 2
+    assert report["deferred"] == 1
+    assert len(box["moves"]) == 2
+    assert moves_seen_commits == [0, 1]
+    assert len(commits) >= 2
+    assert sum(key.startswith("_hidden/") for key in commits[0]) == 1
+    assert sum(key.startswith("_hidden/") for key in commits[1]) == 2
+    remaining = next(row.object_key for row in rows if not row.object_key.startswith("_hidden/"))
+    rest = await mirror.reconcile_quarantine(limit=2)
+    assert [entry["from"] for entry in rest["moved"]] == [remaining]
+    assert rest["deferred"] == 0
+    assert all(row.object_key.startswith("_hidden/") for row in rows)
+
+
+async def test_quarantine_apply_stops_when_the_reconcile_budget_is_spent(db, monkeypatch):
+    monkeypatch.setattr(settings, "ARCHIVE_QUARANTINE_RECONCILE_APPLY", True)
+    target = ArchiveTarget(name="drive", target_type="google_drive", root_path="")
+    db.add(target)
+    await db.flush()
+    row = await _quarantined_object(db, target, "SCMR 1990 SC 9", 1990)
+    box: dict = {}
+    mirror = ArchiveMirror(
+        db,
+        adapter_factory=_factory(box),
+        deadline=time.monotonic() - 1,
+        commit_progress=True,
+    )
+    report = await mirror.reconcile_quarantine()
+    assert report["moved"] == []
+    assert report["deferred"] == 1
+    assert box.get("opened", 0) == 0
+    assert row.object_key == "Citations/SCMR/1990/SCMR_1990_SC_9/judgment.txt"
