@@ -1,0 +1,473 @@
+"""Pre-1990 reporter-year harvest and idempotent requeue of stuck ledger rows.
+
+The search-harvest plan used one floor, PLS_EARLIEST_YEAR (1990 in production), so
+PLD, SCMR, CLC, PCrLJ, PLC and the other journals never queued a year before 1990.
+Stuck 2017-2026 rows (failed, paused, split, pending) need a requeue that does not
+mark a query done unless the fetched count reconciles with the known count.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+from sqlalchemy import func, select
+
+from scraper.config import settings
+from scraper.models import PlsSearchHarvestQuery
+from scraper.pls_search_harvest_core import (
+    base_query_priority,
+    counts_reconcile_for_done,
+    is_paused_harvest_error,
+    page_reports_zero_results,
+    parse_requeue_statuses,
+    parse_requeue_years,
+    priority_frontier_year,
+    reporter_start_year,
+    search_harvest_may_mark_done,
+)
+from scraper.tasks import pls_search_harvest as harvest
+
+
+def test_known_reporters_start_at_the_pls_floor_and_unknown_reporters_at_1947():
+    assert reporter_start_year("PLD") == 1947
+    assert reporter_start_year("SCMR") == 1968
+    assert reporter_start_year("CLC") == 1979
+    assert reporter_start_year("PCrLJ") == 1968
+    assert reporter_start_year("P.Cr.L.J.") == 1968
+    assert reporter_start_year("PLC") == 1975
+    assert reporter_start_year("PLC (C.S.)") == 1980
+    assert reporter_start_year("PLC_CS") == 1980
+    assert reporter_start_year("MLD") == 1981
+    assert reporter_start_year("PLJ") == 1973
+    assert reporter_start_year("GBLR") == 1947
+    assert reporter_start_year("YLR") == 1947
+    assert reporter_start_year("PTD", default=1947) == 1947
+    assert reporter_start_year("PTD", overrides={"PTD": 1952}) == 1952
+    assert reporter_start_year(
+        "CLC",
+        search_map={"limits": {"reporter_earliest_years": {"CLC": 1981}}},
+    ) == 1981
+    assert reporter_start_year(
+        "CLC",
+        overrides={"CLC": 1979},
+        search_map={"limits": {"reporter_earliest_years": {"CLC": 1981}}},
+    ) == 1979
+
+
+def test_pre_1990_priority_sorts_after_every_1990_to_current_year():
+    frontier = priority_frontier_year(0)
+    assert frontier == 1990
+    assert priority_frontier_year(1990) == 1990
+    current = 2026
+    newest = base_query_priority(current, current, frontier)
+    floor = base_query_priority(frontier, current, frontier)
+    historical = base_query_priority(1947, current, frontier)
+    assert newest < floor < historical
+    assert base_query_priority(1989, current, frontier) > floor
+    assert base_query_priority(1989, current, frontier) < historical
+
+
+def test_empty_page_does_not_close_a_year_whose_site_total_is_still_short():
+    done, reason = search_harvest_may_mark_done(site_total=50, rows_seen=10, rows_on_page=0)
+    assert done is False
+    assert "50" in reason
+    assert search_harvest_may_mark_done(site_total=None, rows_seen=0, rows_on_page=0) == (True, "")
+    assert search_harvest_may_mark_done(site_total=0, rows_seen=0, rows_on_page=0) == (True, "")
+    assert page_reports_zero_results("No more result found on your search")
+    assert page_reports_zero_results("<p>0 results found</p>")
+    assert not page_reports_zero_results("<p>12 results found</p>")
+
+
+def test_done_requires_fetched_count_to_reconcile_with_the_known_count():
+    assert counts_reconcile_for_done(site_total=0, rows_seen=0, rows_known=0)
+    assert counts_reconcile_for_done(site_total=10, rows_seen=10, rows_known=10)
+    assert not counts_reconcile_for_done(site_total=10, rows_seen=8, rows_known=8)
+    assert not counts_reconcile_for_done(site_total=10, rows_seen=10, rows_known=7)
+    assert not counts_reconcile_for_done(site_total=None, rows_seen=0, rows_known=0)
+
+
+def test_requeue_selectors_parse_statuses_and_year_spans():
+    assert parse_requeue_statuses("failed,paused") == {"failed", "paused"}
+    assert parse_requeue_statuses(" failed , PAUSED , split ") == {"failed", "paused", "split"}
+    assert parse_requeue_years("2017-2026") == set(range(2017, 2027))
+    assert parse_requeue_years("2017,2019") == {2017, 2019}
+    assert is_paused_harvest_error("PAGES_PER_HOUR=40 spent for 2026-12-05T07 on PakistanLawSite")
+    assert is_paused_harvest_error("RSS 900 MiB >= hard limit 800 MiB")
+    assert not is_paused_harvest_error("reopened: citation grid saturated while this query still has a gap")
+    assert not is_paused_harvest_error(None)
+
+
+async def test_seed_inserts_pre_1990_years_behind_the_current_band(db, monkeypatch):
+    monkeypatch.setattr(settings, "PLS_SUBSCRIBED_REPORTERS", "PLD,SCMR,CLC,GBLR")
+    monkeypatch.setattr(settings, "PLS_EARLIEST_YEAR", 1990)
+    monkeypatch.setattr(settings, "PLS_REPORTER_EARLIEST_YEARS", "")
+    monkeypatch.setattr(settings, "PLS_REPORTER_EARLIEST_YEAR_DEFAULT", 1947)
+
+    async def _no_map(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(harvest, "active_map", _no_map)
+    first = await harvest.seed_search_harvest_plan(db, dry_run=False)
+    await db.commit()
+    rows = (await db.execute(select(PlsSearchHarvestQuery))).scalars().all()
+    by_reporter: dict[str, list[int]] = {}
+    for row in rows:
+        by_reporter.setdefault(row.query_json["reporter"], []).append(int(row.query_json["year"]))
+    assert min(by_reporter["PLD"]) == 1947
+    assert min(by_reporter["SCMR"]) == 1968
+    assert min(by_reporter["CLC"]) == 1979
+    assert min(by_reporter["GBLR"]) == 1947
+    assert 1989 in by_reporter["PLD"]
+    assert 1990 in by_reporter["PLD"]
+    current = datetime.now(timezone.utc).year
+    pld = {int(row.query_json["year"]): row.priority for row in rows if row.query_json["reporter"] == "PLD"}
+    assert pld[current] < pld[1990] < pld[1947]
+    assert int(first["inserted"]) == len(rows)
+    second = await harvest.seed_search_harvest_plan(db, dry_run=False)
+    assert int(second["inserted"]) == 0
+
+
+async def test_gap_focus_claims_current_work_before_a_larger_pre_1990_gap(db, monkeypatch):
+    monkeypatch.setattr(settings, "PLS_SEARCH_HARVEST_GAP_FOCUS", True)
+    monkeypatch.setattr(settings, "PLS_EARLIEST_YEAR", 1990)
+    monkeypatch.setattr(settings, "PLS_SEARCH_HARVEST_SLOT1_REPORTERS", "PLD,SCMR")
+    current = PlsSearchHarvestQuery(
+        source_name="PakistanLawSite",
+        query_key="search:reporter=PLD|year=2017",
+        query_json={"reporter": "PLD", "year": 2017},
+        status="pending",
+        priority=100,
+        gap_size=0,
+        rows_seen=0,
+        rows_known=0,
+    )
+    historical = PlsSearchHarvestQuery(
+        source_name="PakistanLawSite",
+        query_key="search:reporter=SCMR|year=1968",
+        query_json={"reporter": "SCMR", "year": 1968},
+        status="pending",
+        priority=100,
+        gap_size=500,
+        site_total_results=500,
+        rows_seen=500,
+        rows_known=0,
+    )
+    db.add(current)
+    db.add(historical)
+    await db.commit()
+    picked = await harvest.pick_next_query(db, slot=1)
+    assert picked is not None
+    assert picked.query_key == current.query_key
+
+
+def _runner(db, monkeypatch, *, html, rows, total):
+    class FakePipeline:
+        def __init__(self):
+            self.runner = SimpleNamespace(browser=None)
+            self.local_engine = None
+            self.redis_client = None
+
+        async def fetch_results(self, search_map, values):
+            return SimpleNamespace(html=html, url="https://example.test/search")
+
+        async def fetch_detail(self, url):
+            return SimpleNamespace(html="", url=url)
+
+        async def preserve_and_extract(self, detail, route, row):
+            return "staged"
+
+        async def sleep(self, seconds):
+            return None
+
+    async def extract_result_rows(self, *, html, search_map, base_url):
+        return SimpleNamespace(data={"result_rows": rows, "next_page": None, "total_results_if_shown": total})
+
+    monkeypatch.setattr("scraper.extractors.hybrid_extractor.HybridExtractor.extract_result_rows", extract_result_rows)
+    monkeypatch.setattr("scraper.extractors.hybrid_extractor.HybridExtractor.__init__", lambda self, *a, **k: None)
+    monkeypatch.setattr(harvest, "unmapped_harvest_reason", lambda *a, **k: None)
+    monkeypatch.setattr(harvest, "build_harvest_form_values", lambda *a, **k: {})
+    monkeypatch.setattr(harvest, "release_page_result", lambda page: None)
+    monkeypatch.setattr(settings, "PLS_SEARCH_HARVEST_TICK_SECONDS", 0)
+
+    runner = harvest.SearchHarvestRunner.__new__(harvest.SearchHarvestRunner)
+    runner.db = db
+    runner.source = None
+    runner.dry_run = False
+    runner.pipeline = FakePipeline()
+    runner.memory = SimpleNamespace(note_window=lambda: None)
+    runner.pacing_profile = {"login_delay_min": 0, "login_delay_max": 0}
+    runner.spot_check_between_pages = False
+    runner.slot_is_active = True
+
+    async def no_recycle():
+        return None
+
+    runner._maybe_recycle_browser = no_recycle
+    return runner
+
+
+async def _year_query(db, *, year=1948, status="in_progress", **overrides):
+    body = dict(
+        source_name="PakistanLawSite",
+        query_key=f"search:reporter=PLD|year={year}",
+        query_json={"reporter": "PLD", "year": year},
+        status=status,
+        priority=10043,
+        gap_size=0,
+    )
+    body.update(overrides)
+    row = PlsSearchHarvestQuery(**body)
+    db.add(row)
+    await db.commit()
+    return row
+
+
+async def test_zero_row_year_is_done_with_a_reconciled_zero_count(db, monkeypatch):
+    row = await _year_query(db, year=1948)
+    runner = _runner(
+        db,
+        monkeypatch,
+        html="<p>No more result found on your search</p>",
+        rows=[],
+        total=None,
+    )
+    await runner.run_query(row, {})
+    assert row.status == "done"
+    assert row.site_total_results == 0
+    assert row.rows_seen == 0
+    assert row.rows_known == 0
+    assert row.gap_size == 0
+    assert row.last_error is None
+    assert counts_reconcile_for_done(
+        site_total=row.site_total_results,
+        rows_seen=row.rows_seen,
+        rows_known=row.rows_known,
+    )
+
+
+async def test_failure_page_with_no_rows_is_not_recorded_as_a_zero_year(db, monkeypatch):
+    row = await _year_query(db, year=1950)
+    runner = _runner(
+        db,
+        monkeypatch,
+        html="Error Code:700 Sorry Something went wrong",
+        rows=[],
+        total=None,
+    )
+    await runner.run_query(row, {})
+    assert row.status != "done"
+    assert row.site_total_results != 0
+    assert row.last_error
+
+
+async def test_short_site_total_stays_open_when_the_page_is_empty(db, monkeypatch):
+    row = await _year_query(db, year=1960, rows_seen=10, rows_known=10)
+    runner = _runner(db, monkeypatch, html="<p>nothing</p>", rows=[], total=50)
+    await runner.run_query(row, {})
+    assert row.status != "done"
+    assert not counts_reconcile_for_done(
+        site_total=row.site_total_results,
+        rows_seen=row.rows_seen,
+        rows_known=row.rows_known,
+    )
+
+
+def _stuck(year, status, *, reporter="PLD", last_error=None, cursor=None, parent_id=None, **counts):
+    return PlsSearchHarvestQuery(
+        source_name="PakistanLawSite",
+        query_key=f"search:reporter={reporter}|year={year}|status={status}|err={last_error or ''}"[:180],
+        query_json={"reporter": reporter, "year": year},
+        status=status,
+        priority=120,
+        last_error=last_error,
+        cursor_json=cursor or {},
+        parent_id=parent_id,
+        rows_seen=int(counts.get("rows_seen", 0)),
+        rows_known=int(counts.get("rows_known", 0)),
+        site_total_results=counts.get("site_total"),
+        gap_size=int(counts.get("gap_size", 0)),
+        pages_enumerated=int(counts.get("pages", 0)),
+    )
+
+
+async def test_requeue_failed_and_paused_is_idempotent_and_keeps_counts(db, monkeypatch):
+    monkeypatch.setattr(settings, "PLS_EARLIEST_YEAR", 1990)
+    failed = _stuck(
+        2017,
+        "failed",
+        last_error="capped at 500 results and no narrower dimension left to split on (exhausted); NOT complete",
+        rows_seen=82,
+        rows_known=40,
+        site_total=82,
+        gap_size=42,
+        cursor={"page": 2, "row_index": 0, "harvest_attempts": 5, "harvest_retry_after": "2999-01-01T00:00:00+00:00"},
+    )
+    paused = _stuck(
+        2025,
+        "pending",
+        reporter="SCMR",
+        last_error="PAGES_PER_HOUR=40 spent for 2026-12-05T07 on PakistanLawSite",
+        rows_seen=20,
+        rows_known=20,
+        site_total=263,
+        gap_size=243,
+        cursor={"page": 3, "harvest_retry_after": "2999-01-01T00:00:00+00:00"},
+    )
+    clean_pending = _stuck(2018, "pending", reporter="CLC", last_error=None, rows_seen=0, rows_known=0)
+    outside = _stuck(2016, "failed", last_error="boom", rows_seen=1, rows_known=0, site_total=4)
+    citation = PlsSearchHarvestQuery(
+        source_name="PakistanLawSite",
+        query_key="search:citation=2017 SCMR 1",
+        query_json={"citation": "2017 SCMR 1"},
+        status="failed",
+        last_error="boom",
+    )
+    db.add_all([failed, paused, clean_pending, outside, citation])
+    await db.commit()
+    failed_seen = failed.rows_seen
+
+    first = await harvest.requeue_reporter_year_queries(
+        db,
+        statuses="failed,paused",
+        years="2017-2026",
+        dry_run=False,
+    )
+    await db.commit()
+    assert first["requeued"] == 2
+    assert failed.status == "pending"
+    assert failed.rows_seen == failed_seen
+    assert failed.rows_known == 40
+    assert failed.status != "done"
+    assert "harvest_retry_after" not in (failed.cursor_json or {})
+    assert "harvest_attempts" not in (failed.cursor_json or {})
+    assert paused.status == "pending"
+    assert paused.last_error is None
+    assert paused.rows_seen == 20
+    assert clean_pending.status == "pending"
+    assert clean_pending.last_error is None
+    assert outside.status == "failed"
+    assert citation.status == "failed"
+    assert not counts_reconcile_for_done(
+        site_total=failed.site_total_results,
+        rows_seen=failed.rows_seen,
+        rows_known=failed.rows_known,
+    )
+
+    second = await harvest.requeue_reporter_year_queries(
+        db,
+        statuses="failed,paused",
+        years="2017-2026",
+        dry_run=False,
+    )
+    assert second["requeued"] == 0
+
+
+async def test_requeue_split_keeps_children_and_resplits_a_childless_parent(db):
+    parent = _stuck(
+        2017,
+        "split",
+        reporter="PCrLJ",
+        last_error=None,
+        site_total=43,
+        rows_seen=43,
+        rows_known=0,
+        gap_size=43,
+        pages=1,
+    )
+    db.add(parent)
+    await db.flush()
+    child_failed = _stuck(
+        2017,
+        "failed",
+        reporter="PCrLJ",
+        last_error="pagination interrupted: timeout",
+        parent_id=parent.id,
+        rows_seen=10,
+        rows_known=4,
+        site_total=20,
+    )
+    child_failed.query_json = {"reporter": "PCrLJ", "year": 2017, "keyword": "a"}
+    child_failed.query_key = "search:reporter=PCrLJ|year=2017|keyword=a"
+    child_done = _stuck(
+        2017,
+        "done",
+        reporter="PCrLJ",
+        parent_id=parent.id,
+        rows_seen=5,
+        rows_known=5,
+        site_total=5,
+    )
+    child_done.query_json = {"reporter": "PCrLJ", "year": 2017, "keyword": "b"}
+    child_done.query_key = "search:reporter=PCrLJ|year=2017|keyword=b"
+    orphan = _stuck(
+        2026,
+        "split",
+        reporter="PLC",
+        site_total=80,
+        rows_seen=80,
+        rows_known=10,
+        gap_size=70,
+        pages=2,
+        cursor={"page": 4, "row_index": 3},
+    )
+    db.add_all([child_failed, child_done, orphan])
+    await db.commit()
+    child_ids = {child_failed.id, child_done.id}
+
+    result = await harvest.requeue_reporter_year_queries(
+        db,
+        statuses="failed,paused,split",
+        years="2017-2026",
+        dry_run=False,
+    )
+    await db.commit()
+    assert parent.status == "split"
+    assert child_failed.status == "pending"
+    assert child_failed.rows_seen == 10
+    assert child_done.status == "done"
+    assert orphan.status == "pending"
+    assert orphan.pages_enumerated == 0
+    assert orphan.rows_seen == 0
+    assert orphan.cursor_json.get("page") == 1
+    assert orphan.status != "done"
+    remaining = (
+        await db.execute(
+            select(func.count())
+            .select_from(PlsSearchHarvestQuery)
+            .where(PlsSearchHarvestQuery.id.in_(child_ids))
+        )
+    ).scalar()
+    assert int(remaining or 0) == 2
+    assert result["children_requeued"] >= 1
+    assert result["resplit"] >= 1
+
+    again = await harvest.requeue_reporter_year_queries(
+        db,
+        statuses="failed,paused,split",
+        years="2017-2026",
+        dry_run=False,
+    )
+    assert again["resplit"] == 0
+    assert child_done.status == "done"
+    assert parent.status == "split"
+
+
+async def test_requeue_dry_run_does_not_write(db):
+    row = _stuck(2024, "failed", last_error="boom", rows_seen=3, rows_known=1, site_total=9)
+    db.add(row)
+    await db.commit()
+    out = await harvest.requeue_reporter_year_queries(
+        db,
+        statuses="failed",
+        years="2017-2026",
+        dry_run=True,
+    )
+    assert out["dry_run"] is True
+    assert out["requeued"] == 1
+    assert row.status == "failed"
+    assert row.rows_seen == 3
+
+
+def test_requeue_cli_dry_run_on_an_empty_ledger():
+    assert harvest.cli_requeue(["--status", "failed,paused", "--years", "2017-2026"]) == 0

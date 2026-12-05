@@ -35,6 +35,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Re-queue search harvest queries marked done after page 1 with unknown site total",
     )
     reopen.add_argument("--dry-run", action="store_true")
+    requeue = sub.add_parser(
+        "requeue",
+        help=(
+            "Requeue stuck reporter-year harvest rows. "
+            "paused means status paused, or pending/in_progress whose last_error is a "
+            "login, pacing, or memory pause. A split parent is kept; its children are "
+            "queued again, and a split with no children is searched again. Dry-run unless --apply."
+        ),
+    )
+    requeue.add_argument("--status", required=True, help="Comma list: failed, paused, pending, split")
+    requeue.add_argument("--years", required=True, help="Year or span, for example 2017-2026")
+    requeue.add_argument("--reporter", default="", help="Optional comma list of reporters")
+    requeue.add_argument("--dry-run", action="store_true", help="Count only (this is the default)")
+    requeue.add_argument("--apply", action="store_true", help="Write the requeue and commit")
     run = sub.add_parser("search-harvest-run", help="Run one search harvest query (login session lock)")
     run.add_argument("--query-key", default="")
     run.add_argument("--dry-run", action="store_true")
@@ -273,6 +287,17 @@ def main(argv: list[str] | None = None) -> int:
         from scraper.tasks.pls_search_harvest import cli_reopen_premature_done
 
         return cli_reopen_premature_done(["--dry-run"] if args.dry_run else [])
+    if args.command == "requeue":
+        from scraper.tasks.pls_search_harvest import cli_requeue
+
+        requeue_argv = ["--status", args.status, "--years", args.years]
+        if args.reporter:
+            requeue_argv.extend(["--reporter", args.reporter])
+        if args.dry_run:
+            requeue_argv.append("--dry-run")
+        if args.apply:
+            requeue_argv.append("--apply")
+        return cli_requeue(requeue_argv)
     if args.command == "search-harvest-plan":
         from scraper.tasks.pls_search_harvest import cli_plan
 

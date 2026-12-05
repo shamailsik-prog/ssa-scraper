@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from celery import shared_task
 from celery.utils.log import get_task_logger
-from sqlalchemy import and_, case, exists, false, func, or_, select, true
+from sqlalchemy import Integer, and_, case, cast, exists, false, func, or_, select, true
 from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +27,7 @@ from scraper.auth.session_manager import (
 )
 from scraper.config import settings
 from scraper.database import SessionLocal, run_async
+from scraper.extractors.pls_failure_page import detect_pls_case_detail_failure
 from scraper.extractors.scrapegraph_local import LocalScrapeGraphEngine
 from scraper.harvest_lock import harvest_run_pg_lock
 from scraper.harvest_mode import get_harvest_mode, login_pacing_profile
@@ -70,6 +71,14 @@ from scraper.pls_search_harvest_core import (
     search_harvest_may_mark_done_unlinked,
     unlinked_done_safety_error,
     iter_base_plan_queries,
+    iter_reporter_year_plan,
+    base_query_priority,
+    priority_frontier_year,
+    page_reports_zero_results,
+    is_paused_harvest_error,
+    parse_requeue_statuses,
+    parse_requeue_years,
+    DEFAULT_REPORTER_EARLIEST_YEAR,
     make_query_key,
     normalize_query_json,
     parse_total_results_from_html,
@@ -173,7 +182,8 @@ async def seed_search_harvest_plan(
     """Idempotently insert base (reporter × year) queries."""
     now = datetime.now(timezone.utc)
     current_year = now.year
-    earliest = int(settings.PLS_EARLIEST_YEAR or 0) or current_year
+    frontier = priority_frontier_year(int(settings.PLS_EARLIEST_YEAR or 0))
+    default_year = int(getattr(settings, "PLS_REPORTER_EARLIEST_YEAR_DEFAULT", DEFAULT_REPORTER_EARLIEST_YEAR) or DEFAULT_REPORTER_EARLIEST_YEAR)
     smap = search_map
     if smap is None:
         m = await active_map(db, SOURCE_NAME)
@@ -182,13 +192,22 @@ async def seed_search_harvest_plan(
         subscribed=settings.subscribed_reporters,
         map_reporters=_reporter_options_from_map(smap),
     )
-    years = years_for_plan(earliest, current_year)
+    planned = list(
+        iter_reporter_year_plan(
+            reporters,
+            current_year,
+            search_map=smap,
+            overrides=settings.reporter_earliest_year_overrides,
+            default_year=default_year,
+        )
+    )
+    years = {int(query["year"]) for query in planned}
     existing = {
         r.query_key
         for r in (await db.execute(select(PlsSearchHarvestQuery).where(PlsSearchHarvestQuery.source_name == SOURCE_NAME))).scalars().all()
     }
     to_add: List[PlsSearchHarvestQuery] = []
-    for query_json in iter_base_plan_queries(reporters, years):
+    for query_json in planned:
         key = make_query_key(query_json)
         if key in existing:
             continue
@@ -198,7 +217,7 @@ async def seed_search_harvest_plan(
                 query_key=key,
                 query_json=query_json,
                 status="pending",
-                priority=100 + (current_year - int(query_json["year"])),
+                priority=base_query_priority(int(query_json["year"]), current_year, frontier),
             )
         )
         existing.add(key)
@@ -323,9 +342,19 @@ def _citation_only_clause():
     return citation_only_sql_clause()
 
 
-async def _structured_pending_count(db: AsyncSession, reporter_shard: Optional[int]) -> int:
+async def _structured_pending_count(
+    db: AsyncSession,
+    reporter_shard: Optional[int],
+    *,
+    current_band_only: bool = False,
+) -> int:
     """Pending rows a tick should actually run. Citation-only lookups do not count: a backlog of
-    them (1967 PTD, 1979 SCMR, …) used to look like work and blocked reporter-year reopens."""
+    them (1967 PTD, 1979 SCMR, …) used to look like work and blocked reporter-year reopens.
+
+    ``current_band_only`` ignores pre-frontier years so a 1947 backfill does not block reopening
+    the 1990-current reporter-years. The dispatcher still sees those rows in the full count and
+    keeps the search-harvest slot on them instead of moving on to case-serial walk.
+    """
     stmt = (
         select(func.count())
         .select_from(PlsSearchHarvestQuery)
@@ -335,6 +364,8 @@ async def _structured_pending_count(db: AsyncSession, reporter_shard: Optional[i
             ~_citation_only_clause(),
         )
     )
+    if current_band_only:
+        stmt = stmt.where(~_pre_frontier_year_clause())
     if reporter_shard in (0, 1):
         stmt = stmt.where(_share_filter(int(reporter_shard) + 1))
     return int((await db.execute(stmt)).scalar() or 0)
@@ -355,15 +386,15 @@ async def ensure_search_harvest_frontier(
     once the reporter-year frontier is idle.
     """
     reopened = await reopen_gapped_search_harvest_queries(db, reporter_shard=reporter_shard)
-    pending = await _structured_pending_count(db, reporter_shard)
+    current_pending = await _structured_pending_count(db, reporter_shard, current_band_only=True)
     inserted = 0
-    if pending <= 0:
+    if current_pending <= 0:
         seeded = await seed_search_harvest_plan(db, dry_run=False)
         inserted = int(seeded.get("inserted") or 0)
-        pending = await _structured_pending_count(db, reporter_shard)
-    if pending <= 0:
+        current_pending = await _structured_pending_count(db, reporter_shard, current_band_only=True)
+    if current_pending <= 0:
         reopened += await reopen_finished_reporter_year_queries(db, reporter_shard=reporter_shard)
-        pending = await _structured_pending_count(db, reporter_shard)
+    pending = await _structured_pending_count(db, reporter_shard)
     return {"pending": int(pending), "inserted": inserted, "reopened": reopened}
 
 
@@ -635,7 +666,13 @@ def _gap_priority_order(stmt, model=None):
     """
     model = model or PlsSearchHarvestQuery
     lane, gap = _gap_priority_columns(model)
+    # Pre-frontier years (before PLS_EARLIEST_YEAR, or 1990 when that is unset) sort
+    # after every current-band row, including a gap-0 year, so the 1990-current
+    # gaps finish before the historical backfill. Within each band the order is
+    # unchanged.
+    historical = case((_pre_frontier_year_clause(model), 1), else_=0)
     return stmt.order_by(
+        historical.asc(),
         lane.asc(),
         gap.desc(),
         _citation_only_clause().asc() if model is PlsSearchHarvestQuery else citation_only_sql_clause(model).asc(),
@@ -653,6 +690,25 @@ def _pick_order(stmt):
 def _reporter_sql(model=None):
     body = (model or PlsSearchHarvestQuery).query_json
     return func.upper(func.regexp_replace(func.coalesce(body["reporter"].astext, ""), r"[\s.]", "", "g"))
+
+
+def _pre_frontier_year_clause(model=None):
+    """A reporter-year (or a split of one) whose year is before the current harvest floor.
+
+    Citation lookups have no reporter year and stay in the current band. The floor is
+    PLS_EARLIEST_YEAR when that is set, otherwise 1990.
+    """
+    model = model or PlsSearchHarvestQuery
+    frontier = priority_frontier_year(int(settings.PLS_EARLIEST_YEAR or 0))
+    year = model.query_json["year"].astext
+    reporter = model.query_json["reporter"].astext
+    year_int = case((year.op("~")(r"^[0-9]+$"), cast(year, Integer)), else_=None)
+    return and_(
+        reporter.is_not(None),
+        reporter != "",
+        year_int.is_not(None),
+        year_int < frontier,
+    )
 
 
 def _share_filter(slot: int, model=None):
@@ -692,6 +748,7 @@ def _due_positive_gap_exists(cutoff: datetime, *, slot: Optional[int], take_over
         other.source_name == SOURCE_NAME,
         _remaining_gap_sql(other) > 0,
         ~citation_only_sql_clause(other),
+        ~_pre_frontier_year_clause(other),
         _retry_ready_clause(model=other),
         or_(
             other.status.in_(("pending", "in_progress")),
@@ -715,6 +772,7 @@ def _recent_open_gap0_exists(cutoff: datetime, *, slot: Optional[int], take_over
         recent.last_run_at.is_not(None),
         recent.last_run_at >= cutoff,
         ~citation_only_sql_clause(recent),
+        ~_pre_frontier_year_clause(recent),
     )
     return exists(_scoped(stmt, recent, slot=slot, take_over=take_over))
 
@@ -873,6 +931,7 @@ def _hot_positive_gap_clause():
     return and_(
         _remaining_gap_sql() > 0,
         ~_citation_only_clause(),
+        ~_pre_frontier_year_clause(),
         _retry_ready_clause(),
         PlsSearchHarvestQuery.status.in_(("pending", "in_progress", "done", "split")),
         ~_has_harvest_children(PlsSearchHarvestQuery),
@@ -1552,6 +1611,9 @@ class SearchHarvestRunner:
             start_row_index = 0
             cursor["row_index"] = 0
             nxt = outcome.data.get("next_page")
+            page_html = getattr(page, "html", "") or ""
+            zero_result_page = page_reports_zero_results(page_html)
+            failure_page = detect_pls_case_detail_failure(page_html)
             release_page_result(page)
             try:
                 browser = self.pipeline.runner.browser
@@ -1650,7 +1712,39 @@ class SearchHarvestRunner:
                     rows_seen=rows_seen,
                     rows_on_page=len(rows),
                 )
-                if not may_done and confirmed_last and site_total is None:
+                if may_done and len(rows) == 0 and int(rows_seen) == 0:
+                    if failure_page:
+                        # A failure shell is not an empty year. Leave it open so the
+                        # requeue path can retry it; do not record site_total=0.
+                        may_done = False
+                        incomplete_reason = failure_page
+                    elif site_total is None or int(site_total) == 0 or zero_result_page:
+                        # The site listed nothing for this reporter-year. Record a
+                        # reconciled zero so a later premature-done reopen does not
+                        # turn the year into an error.
+                        site_total = 0
+                        rows_seen = 0
+                        rows_known = 0
+                        rows_unlinked = 0
+                        query_row.site_total_results = 0
+                        query_row.rows_seen = 0
+                        query_row.rows_known = 0
+                        query_row.gap_size = 0
+                        query_row.last_error = None
+                if not may_done and confirmed_last and site_total is None and not failure_page:
+                    may_done = True
+                elif (
+                    not may_done
+                    and confirmed_last
+                    and not failure_page
+                    and len(rows) == 0
+                    and site_total is not None
+                    and int(rows_seen) < int(site_total)
+                ):
+                    # Confirming reread of a list that ended short of the site total.
+                    # Soft-M2 (#408) still marks that finish done: a linked gap is
+                    # retried, and a site-total gap is recorded and then left done.
+                    # A first fetch that is short of the site total stays open above.
                     may_done = True
                 done_unlinked = False
                 unlinked_reason = ""
@@ -1969,7 +2063,7 @@ async def _run_search_harvest_locked(
             # the other slot's reporters.
             shard = chosen - 1
             await reopen_gapped_search_harvest_queries(db, reporter_shard=shard)
-            if await _structured_pending_count(db, shard) <= 0:
+            if await _structured_pending_count(db, shard, current_band_only=True) <= 0:
                 await reopen_finished_reporter_year_queries(db, reporter_shard=shard)
         if query_key:
             query_row = await pick_next_query(db, query_key=query_key)
@@ -2163,6 +2257,243 @@ def _pls_search_harvest_tick_body(**kwargs) -> Dict[str, Any]:
         result["queued_next_tick"] = next_slot
     return result
 
+
+
+def _clear_lease_backoff(cursor: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    body = dict(cursor or {})
+    for key in ("harvest_attempts", "harvest_retry_after", "harvest_reclaim_open", "harvest_empty_passes"):
+        body.pop(key, None)
+    return body
+
+
+def _query_year(query_json: Any) -> Optional[int]:
+    raw = (query_json or {}).get("year")
+    if raw in (None, ""):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _row_matches_requeue(row: PlsSearchHarvestQuery, wanted: Set[str]) -> bool:
+    status = (row.status or "").lower()
+    if status == "failed" and "failed" in wanted:
+        return True
+    if status == "split" and "split" in wanted:
+        return True
+    paused = status == "paused" or (
+        status in ("pending", "in_progress", "paused") and is_paused_harvest_error(row.last_error)
+    )
+    if paused and "paused" in wanted:
+        return True
+    if status == "pending" and "pending" in wanted and not is_paused_harvest_error(row.last_error):
+        return True
+    return False
+
+
+def _needs_claim_refresh(row: PlsSearchHarvestQuery) -> bool:
+    """A pending row is already queued unless a backoff is holding it."""
+    if (row.status or "").lower() != "pending":
+        return True
+    cursor = row.cursor_json or {}
+    if cursor.get("harvest_retry_after") or cursor.get("harvest_reclaim_open"):
+        return True
+    if is_paused_harvest_error(row.last_error):
+        return True
+    return False
+
+
+def _mark_requeued(row: PlsSearchHarvestQuery) -> None:
+    """Return a stuck row to pending without pretending its counts reconcile."""
+    row.status = "pending"
+    row.cursor_json = _clear_lease_backoff(row.cursor_json)
+    row.last_error = None
+
+
+def _mark_resplit(row: PlsSearchHarvestQuery) -> None:
+    """A split parent with no children is searched again so the harvest can split it. It is not marked done."""
+    row.status = "pending"
+    row.pages_enumerated = 0
+    row.rows_seen = 0
+    row.rows_known = 0
+    row.rows_new = 0
+    row.gap_size = 0
+    row.site_total_results = None
+    row.split_reason = None
+    row.cursor_json = {"page": 1, "row_index": 0, **{k: v for k, v in _clear_lease_backoff(row.cursor_json).items() if k not in ("page", "row_index")}}
+    kept = fresh_cursor_keeping_annexure_state(row.cursor_json)
+    for key in ("harvest_attempts", "harvest_retry_after", "harvest_reclaim_open", "harvest_empty_passes"):
+        kept.pop(key, None)
+    row.cursor_json = kept
+    row.last_error = None
+
+
+async def requeue_reporter_year_queries(
+    db: AsyncSession,
+    *,
+    statuses: str,
+    years: str,
+    dry_run: bool = True,
+    reporters: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Put stuck reporter-year ledger rows back on the queue.
+
+    Failed and paused rows resume with their fetched counts intact. A split parent
+    keeps every child. Children that are failed, paused, or in progress are queued
+    again. A split parent with no children is returned to pending so the next tick
+    can split it. Nothing is marked done here: a done mark still requires the
+    fetched count to reconcile with the known count, which this command does not decide.
+    Running it twice does not queue a row that is already pending without a backoff.
+    """
+    wanted = parse_requeue_statuses(statuses)
+    year_set = parse_requeue_years(years)
+    reporter_filter = None
+    if reporters:
+        from scraper.pls_search_harvest_core import normalise_reporter
+
+        reporter_filter = {normalise_reporter(part) for part in reporters.split(",") if part.strip()}
+    sql_statuses = set()
+    if "failed" in wanted:
+        sql_statuses.add("failed")
+    if "split" in wanted:
+        sql_statuses.add("split")
+    if "pending" in wanted or "paused" in wanted:
+        sql_statuses.update({"pending", "in_progress"})
+    if "paused" in wanted:
+        sql_statuses.add("paused")
+    reporter_text = PlsSearchHarvestQuery.query_json["reporter"].astext
+    rows = (
+        await db.execute(
+            select(PlsSearchHarvestQuery).where(
+                PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+                PlsSearchHarvestQuery.status.in_(sorted(sql_statuses)),
+                reporter_text.is_not(None),
+                reporter_text != "",
+            )
+        )
+    ).scalars().all()
+    matched: List[PlsSearchHarvestQuery] = []
+    for row in rows:
+        year = _query_year(row.query_json)
+        if year not in year_set:
+            continue
+        if reporter_filter is not None:
+            from scraper.pls_search_harvest_core import normalise_reporter
+
+            if normalise_reporter((row.query_json or {}).get("reporter")) not in reporter_filter:
+                continue
+        if not _row_matches_requeue(row, wanted):
+            continue
+        matched.append(row)
+
+    split_parents = [row for row in matched if (row.status or "").lower() == "split"]
+    children_by_parent: Dict[Any, List[PlsSearchHarvestQuery]] = {}
+    if split_parents:
+        parent_ids = [row.id for row in split_parents]
+        kids = (
+            await db.execute(
+                select(PlsSearchHarvestQuery).where(
+                    PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+                    PlsSearchHarvestQuery.parent_id.in_(parent_ids),
+                )
+            )
+        ).scalars().all()
+        for kid in kids:
+            children_by_parent.setdefault(kid.parent_id, []).append(kid)
+
+    requeued = 0
+    children_requeued = 0
+    resplit = 0
+    split_kept = 0
+    unchanged = 0
+    keys: List[str] = []
+    touched: Set[Any] = set()
+
+    def _queue(row: PlsSearchHarvestQuery, *, child: bool) -> None:
+        nonlocal requeued, children_requeued, unchanged
+        if row.id in touched:
+            return
+        if not _needs_claim_refresh(row):
+            unchanged += 1
+            touched.add(row.id)
+            return
+        touched.add(row.id)
+        keys.append(row.query_key)
+        if child:
+            children_requeued += 1
+        else:
+            requeued += 1
+        if not dry_run:
+            _mark_requeued(row)
+
+    for parent in split_parents:
+        kids = children_by_parent.get(parent.id) or []
+        touched.add(parent.id)
+        if not kids:
+            resplit += 1
+            keys.append(parent.query_key)
+            if not dry_run:
+                _mark_resplit(parent)
+            continue
+        split_kept += 1
+        for kid in kids:
+            status = (kid.status or "").lower()
+            if status in ("done", "done_unlinked", "skipped"):
+                continue
+            if status == "split":
+                # A nested split is handled when it is itself in the matched set.
+                continue
+            _queue(kid, child=True)
+
+    for row in matched:
+        if row.id in touched:
+            continue
+        if (row.status or "").lower() == "split":
+            continue
+        _queue(row, child=bool(row.parent_id))
+
+    if not dry_run and (requeued or children_requeued or resplit):
+        await db.flush()
+    return {
+        "dry_run": dry_run,
+        "matched": len(matched),
+        "requeued": requeued,
+        "children_requeued": children_requeued,
+        "resplit": resplit,
+        "split_kept": split_kept,
+        "unchanged": unchanged,
+        "query_keys": keys[:50],
+    }
+
+
+def cli_requeue(argv: Optional[List[str]] = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Requeue stuck PLS reporter-year harvest rows")
+    parser.add_argument("--status", required=True, help="Comma list: failed, paused, pending, split")
+    parser.add_argument("--years", required=True, help="Year or span, for example 2017-2026")
+    parser.add_argument("--reporter", default="", help="Optional comma list of reporters")
+    parser.add_argument("--dry-run", action="store_true", help="Count only (default unless --apply)")
+    parser.add_argument("--apply", action="store_true", help="Write the requeue and commit")
+    args = parser.parse_args(argv)
+    dry_run = not (args.apply and not args.dry_run)
+
+    async def _run():
+        async with SessionLocal() as db:
+            out = await requeue_reporter_year_queries(
+                db,
+                statuses=args.status,
+                years=args.years,
+                reporters=args.reporter or None,
+                dry_run=dry_run,
+            )
+            if not dry_run:
+                await db.commit()
+            return out
+
+    print(json.dumps(run_async(_run()), indent=2))
+    return 0
 
 
 def cli_plan(argv: Optional[List[str]] = None) -> int:
