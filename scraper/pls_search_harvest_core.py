@@ -99,6 +99,184 @@ def years_for_plan(earliest_year: int, current_year: int) -> List[int]:
     return list(range(end, start - 1, -1))
 
 
+# First year each journal is known to cover on the PLS Citation Search list.
+# PLD, SCMR and CLC are the years named by the 2026-12-05 harvest audit.
+# PCrLJ's first printed volume is 1968. PLC's first volumes are the mid-1970s.
+# PLC (C.S.) is in print by 1990 (a stored citation is 1990 PLC (CS) 733); 1980
+# is a decade earlier so a late guess cannot skip the 1980s. MLD (Monthly Law
+# Digest) starts in 1981. PLJ starts in 1973. A reporter that is not listed
+# uses DEFAULT_REPORTER_EARLIEST_YEAR (1947) unless PLS_REPORTER_EARLIEST_YEARS
+# or the search map's limits.reporter_earliest_years overrides it.
+REPORTER_EARLIEST_YEARS = {
+    "PLD": 1947,
+    "SCMR": 1968,
+    "CLC": 1979,
+    "PCrLJ": 1968,
+    "PLC": 1975,
+    "PLC(CS)": 1980,
+    "MLD": 1981,
+    "PLJ": 1973,
+}
+DEFAULT_REPORTER_EARLIEST_YEAR = 1947
+# Years before this stay behind the 1990-current band. Production's
+# PLS_EARLIEST_YEAR is 1990; when that setting is unset the same band is kept
+# so a 1947 backfill cannot pass unfinished 1990-current rows.
+SEARCH_HARVEST_PRIORITY_FRONTIER_YEAR = 1990
+IN_FRONTIER_PRIORITY_BASE = 100
+PRE_FRONTIER_PRIORITY_BASE = 10_000
+_PAUSE_ERROR_RE = re.compile(
+    r"pages_per_(?:hour|day)|pacing budget|login required|rss \d+ mib >= hard limit|\bpaused\b",
+    re.IGNORECASE,
+)
+_ZERO_RESULT_PAGE_RE = re.compile(
+    r"no\s+more\s+result\s+found\s+on\s+your\s+search|no\s+records?\s+found|no\s+results?\s+found|\b0\s+results?\b",
+    re.IGNORECASE,
+)
+_REQUEUE_STATUSES = frozenset({"failed", "paused", "pending", "split"})
+
+
+def _reporter_year_key(reporter: Any) -> str:
+    key = normalise_reporter(reporter)
+    if key in {"PLCCS", "PLC_CS"}:
+        return "PLC(CS)"
+    return key
+
+
+def _builtin_earliest_years() -> Dict[str, int]:
+    return {_reporter_year_key(name): int(year) for name, year in REPORTER_EARLIEST_YEARS.items()}
+
+
+def _year_overrides(raw: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for name, year in (raw or {}).items():
+        text = str(year).strip()
+        if not text or not text.lstrip("-").isdigit():
+            continue
+        value = int(text)
+        if value <= 0:
+            continue
+        out[_reporter_year_key(name)] = value
+    return out
+
+
+def reporter_start_year(
+    reporter: Any,
+    *,
+    overrides: Optional[Dict[str, Any]] = None,
+    search_map: Optional[Dict[str, Any]] = None,
+    default: int = DEFAULT_REPORTER_EARLIEST_YEAR,
+) -> int:
+    """Earliest year to queue for one reporter. Env overrides beat the search map, which beats the built-in floor."""
+    key = _reporter_year_key(reporter)
+    env_years = _year_overrides(overrides)
+    if key in env_years:
+        return env_years[key]
+    limits = (search_map or {}).get("limits") or {}
+    mapped = _year_overrides(limits.get("reporter_earliest_years") if isinstance(limits, dict) else None)
+    if key in mapped:
+        return mapped[key]
+    builtin = _builtin_earliest_years()
+    if key in builtin:
+        return builtin[key]
+    floor = int(default or 0)
+    return floor if floor > 0 else DEFAULT_REPORTER_EARLIEST_YEAR
+
+
+def priority_frontier_year(configured_earliest: int) -> int:
+    """The firm's current harvest floor. Years before it are the lower-priority backfill."""
+    year = int(configured_earliest or 0)
+    if year <= 0:
+        return SEARCH_HARVEST_PRIORITY_FRONTIER_YEAR
+    return year
+
+
+def base_query_priority(year: int, current_year: int, frontier_year: int) -> int:
+    """Lower numbers are claimed first. Every pre-frontier year sorts after every frontier year."""
+    year = int(year)
+    current_year = int(current_year)
+    frontier_year = int(frontier_year)
+    if year >= frontier_year:
+        return IN_FRONTIER_PRIORITY_BASE + max(0, current_year - year)
+    return PRE_FRONTIER_PRIORITY_BASE + (frontier_year - year)
+
+
+def iter_reporter_year_plan(
+    reporters: Sequence[str],
+    current_year: int,
+    *,
+    search_map: Optional[Dict[str, Any]] = None,
+    overrides: Optional[Dict[str, Any]] = None,
+    default_year: int = DEFAULT_REPORTER_EARLIEST_YEAR,
+) -> Iterable[Dict[str, Any]]:
+    """Reporter × year queries from each reporter's own start year through the current year, newest first."""
+    for reporter in reporters:
+        rep = str(reporter).strip()
+        if not rep:
+            continue
+        start = reporter_start_year(rep, overrides=overrides, search_map=search_map, default=default_year)
+        years = years_for_plan(start, int(current_year))
+        yield from iter_base_plan_queries([rep], years)
+
+
+def page_reports_zero_results(html: Optional[str]) -> bool:
+    """True when the search page itself says the query matched nothing."""
+    return bool(_ZERO_RESULT_PAGE_RE.search(html or ""))
+
+
+def counts_reconcile_for_done(*, site_total: Optional[int], rows_seen: int, rows_known: int) -> bool:
+    """A query is done only when the fetched rows equal the known rows and meet the site total.
+
+    Soft-M2 (#408): an unknown total, a short fetch, or fetched rows that are not
+    yet known must not be marked done. A year the site lists as empty reconciles
+    as site_total=0, rows_seen=0, rows_known=0.
+    """
+    seen = int(rows_seen or 0)
+    known = int(rows_known or 0)
+    if site_total is None:
+        return False
+    total = int(site_total)
+    if seen != known:
+        return False
+    return seen >= total
+
+
+def is_paused_harvest_error(last_error: Optional[str]) -> bool:
+    """True when a ledger error is a rate-limit, login, or memory pause, not a harvest failure."""
+    if not last_error:
+        return False
+    return bool(_PAUSE_ERROR_RE.search(str(last_error)))
+
+
+def parse_requeue_statuses(text: str) -> Set[str]:
+    statuses = {part.strip().lower() for part in str(text or "").split(",") if part.strip()}
+    unknown = statuses - _REQUEUE_STATUSES
+    if unknown:
+        raise ValueError(f"unknown requeue status: {', '.join(sorted(unknown))}")
+    if not statuses:
+        raise ValueError("requeue status is empty")
+    return statuses
+
+
+def parse_requeue_years(text: str) -> Set[int]:
+    """'2017-2026' or '2017,2019' or a mix of both."""
+    years: Set[int] = set()
+    for part in str(text or "").split(","):
+        piece = part.strip()
+        if not piece:
+            continue
+        if "-" in piece:
+            left, right = piece.split("-", 1)
+            start, end = int(left), int(right)
+            if start > end:
+                start, end = end, start
+            years.update(range(start, end + 1))
+        else:
+            years.add(int(piece))
+    if not years:
+        raise ValueError("requeue years are empty")
+    return years
+
+
 def iter_base_plan_queries(
     reporters: Sequence[str],
     years: Sequence[int],
@@ -1049,9 +1227,16 @@ def search_harvest_may_mark_done(
     """When the extractor reports no next-page link, decide if the query may be marked done.
 
     Done only for a genuinely empty page, or when the site total is known and every row was seen.
-    Unlinkable rows use status done_unlinked via search_harvest_may_mark_done_unlinked instead.
+    An empty page whose site total is still larger than the rows fetched is not done: the fetched
+    count does not reconcile with the known count (Soft-M2). Unlinkable rows use status
+    done_unlinked via search_harvest_may_mark_done_unlinked instead.
     """
     if rows_on_page == 0:
+        if site_total is not None and int(rows_seen) < int(site_total):
+            return (
+                False,
+                f"empty page but rows_seen={rows_seen}<site_total={site_total}",
+            )
         return True, ""
     if site_total is None:
         return False, "pagination ended without next link and site total unknown"

@@ -437,7 +437,17 @@ class Settings(BaseSettings):
         description="A public source whose run stopped at its page limit, completed work and still has frontier rows runs again this soon instead of waiting its cadence. 0 = always wait the cadence (dispatcher backlog override off).",
     )
     PLS_SUBSCRIBED_REPORTERS: str = Field(default="", description="Comma list. Firm value. Blank = NOT CONFIGURED; Tier 1 idles.")
-    PLS_EARLIEST_YEAR: int = Field(default=0, description="Firm value. 0 = NOT CONFIGURED; Tier 1 covers current year only.")
+    PLS_EARLIEST_YEAR: int = Field(default=0, description="Firm value. 0 = NOT CONFIGURED; Tier 1 covers current year only. Search-harvest uses this as the priority frontier (years before it are queued behind it), not as the per-reporter start year.")
+    PLS_REPORTER_EARLIEST_YEARS: str = Field(
+        default="",
+        description="Optional reporter=year overrides for the search-harvest plan, comma separated. Example: PLD=1947,SCMR=1968,CLC=1979. Blank keeps the built-in PLS start years. Unknown reporters use PLS_REPORTER_EARLIEST_YEAR_DEFAULT.",
+    )
+    PLS_REPORTER_EARLIEST_YEAR_DEFAULT: int = Field(
+        default=1947,
+        ge=1800,
+        le=2100,
+        description="Start year for a reporter with no built-in year and no PLS_REPORTER_EARLIEST_YEARS override. 1947 does not skip a year the PLS search list might offer.",
+    )
     PLS_TIER3_VOCABULARY: str = Field(default="", description="Optional comma list seeding the Tier 3 vocabulary sweep.")
     PLS_SEARCH_HARVEST_ENABLED: bool = Field(
         default=False,
@@ -959,6 +969,7 @@ class Settings(BaseSettings):
 
     @field_validator(
         "PLS_EARLIEST_YEAR",
+        "PLS_REPORTER_EARLIEST_YEAR_DEFAULT",
         "EMBEDDING_DIM",
         "OPENAI_EMBEDDING_DIMENSIONS",
         "SGAI_SCHEMA_VERSION",
@@ -1241,6 +1252,20 @@ class Settings(BaseSettings):
     @property
     def subscribed_reporters(self) -> List[str]:
         return [x for x in self.PLS_SUBSCRIBED_REPORTERS.split(",") if x]
+
+    @property
+    def reporter_earliest_year_overrides(self) -> Dict[str, int]:
+        """reporter=year pairs from PLS_REPORTER_EARLIEST_YEARS. Invalid pairs are ignored."""
+        out: Dict[str, int] = {}
+        for part in (self.PLS_REPORTER_EARLIEST_YEARS or "").split(","):
+            piece = part.strip()
+            if not piece or "=" not in piece:
+                continue
+            name, _, year = piece.partition("=")
+            name, year = name.strip(), year.strip()
+            if name and year.isdigit() and int(year) > 0:
+                out[name] = int(year)
+        return out
 
     @property
     def grid_journals(self) -> List[str]:
