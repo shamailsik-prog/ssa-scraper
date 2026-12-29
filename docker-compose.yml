@@ -33,6 +33,8 @@ services:
   # Login-session queue: PakistanLawSite only, one worker, concurrency 1 (specification 1, 3.1).
   worker-scraper:
     <<: *app
+    # Reap orphaned browser and health-check processes; Celery as PID 1 leaves zombies.
+    init: true
     depends_on:
       api:
         condition: service_healthy
@@ -48,6 +50,8 @@ services:
   # queued behind them expired before it ran (owner's 3-minute re-login rule, 13 October 2026).
   worker-login-recovery:
     <<: *app
+    # Reap orphaned browser and health-check processes; Celery as PID 1 leaves zombies.
+    init: true
     depends_on:
       api:
         condition: service_healthy
@@ -62,6 +66,8 @@ services:
   # Public sources, promotion, treatment, archive mirror, reconcile and dispatch (specification 1).
   worker-public:
     <<: *app
+    # Reap orphaned browser and health-check processes; Celery as PID 1 leaves zombies.
+    init: true
     depends_on:
       api:
         condition: service_healthy
@@ -77,6 +83,8 @@ services:
   # worker-public can never hold them up (worker-public still serves this queue as a fallback).
   worker-maintenance:
     <<: *app
+    # Reap orphaned browser and health-check processes; Celery as PID 1 leaves zombies.
+    init: true
     depends_on:
       api:
         condition: service_healthy
@@ -90,6 +98,8 @@ services:
 
   worker-embed:
     <<: *app
+    # Reap orphaned browser and health-check processes; Celery as PID 1 leaves zombies.
+    init: true
     depends_on:
       api:
         condition: service_healthy
