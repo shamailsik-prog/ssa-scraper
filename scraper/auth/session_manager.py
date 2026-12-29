@@ -1379,6 +1379,44 @@ class PlaywrightBrowser:
                 f"Citation Search panel stayed hidden on dashboard (slot {self.slot_number}): {exc}"
             ) from exc
 
+    async def _resolve_select_option(self, selector: str, value: str) -> str:
+        """Resolve value against a live <select>'s <option> values/labels before select_option.
+
+        Prevents 90s Playwright timeouts when option casing/spacing differs from the
+        canonical query value (e.g. 'PCrLJ' vs 'PCRLJ') and fails fast with the
+        available options when the option is genuinely absent.
+        """
+        if self._page is None:
+            return value
+        opts = await self._wrap(
+            self._page.evaluate(
+                """(sel) => {
+                  const el = document.querySelector(sel);
+                  if (!el || !el.options) return null;
+                  return Array.from(el.options).map((o) => [String(o.value ?? ''), String(o.text ?? '')]);
+                }""",
+                selector,
+            )
+        )
+        if not opts:
+            return value
+        raw = str(value or "")
+        low = raw.strip().lower()
+        compact = "".join(low.split())
+        for ov, _ol in opts:
+            if ov == raw:
+                return ov
+        for ov, ol in opts:
+            if ov.strip().lower() == low or ol.strip().lower() == low:
+                return ov
+        for ov, ol in opts:
+            if "".join(ov.lower().split()) == compact or "".join(ol.lower().split()) == compact:
+                return ov
+        avail = [ov for ov, _ in opts[:25]]
+        raise ValueError(
+            f"select_option {selector!r}: value {raw!r} not found in live options {avail}"
+        )
+
     async def submit_search(self, search_map: Dict[str, Any], values: Dict[str, str], **kwargs: Any) -> PageResult:
         from scraper.search_form_roles import resolve_harvest_fields
 
@@ -1393,7 +1431,8 @@ class PlaywrightBrowser:
                 continue
             sel, kind = f["selector"], f.get("kind", "text")
             if kind == "select":
-                await self._wrap(self._page.select_option(sel, value=value))
+                resolved_val = await self._resolve_select_option(sel, value)
+                await self._wrap(self._page.select_option(sel, value=resolved_val))
             elif kind == "checkbox":
                 if value in ("1", "true", "on"):
                     await self._wrap(self._page.check(sel))

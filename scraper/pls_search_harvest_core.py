@@ -410,6 +410,44 @@ def _prune_empty_harvest_values(values: Dict[str, str]) -> Dict[str, str]:
     return {k: v for k, v in values.items() if v is not None and str(v).strip() != ""}
 
 
+def resolve_select_option_value(field_spec: Dict[str, Any], raw_value: str) -> str:
+    """Resolve a form value against a select field's known options/option_labels.
+
+    Matches exact option value first, then case-insensitive value, then
+    case-insensitive label, then whitespace-stripped case-insensitive value/label
+    (e.g. 'PCrLJ' -> 'PCRLJ', 'PLCN' -> 'PLC N'). Returns raw_value unchanged
+    when no option list is present or no option matches.
+    """
+    val = str(raw_value or "")
+    if not val or not isinstance(field_spec, dict) or field_spec.get("kind") != "select":
+        return val
+    options = [str(o) for o in (field_spec.get("options") or []) if o is not None]
+    labels = field_spec.get("option_labels") or []
+    if not options and not labels:
+        return val
+    if val in options:
+        return val
+    val_low = val.strip().lower()
+    val_compact = "".join(val_low.split())
+    for opt in options:
+        if opt.strip().lower() == val_low:
+            return opt
+    for pair in labels:
+        if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+            opt_val, opt_lbl = str(pair[0]), str(pair[1])
+            if opt_lbl.strip().lower() == val_low or opt_val.strip().lower() == val_low:
+                return opt_val
+    for opt in options:
+        if "".join(opt.lower().split()) == val_compact:
+            return opt
+    for pair in labels:
+        if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+            opt_val, opt_lbl = str(pair[0]), str(pair[1])
+            if "".join(opt_lbl.lower().split()) == val_compact or "".join(opt_val.lower().split()) == val_compact:
+                return opt_val
+    return val
+
+
 def build_harvest_form_values(
     search_map: Dict[str, Any],
     query_json: Dict[str, Any],
@@ -459,6 +497,10 @@ def build_harvest_form_values(
             values["keyword"] = str(query_json[role])
     if "page" in fields and page > 1:
         values["page"] = str(page)
+    for role, val in list(values.items()):
+        spec = fields.get(role)
+        if isinstance(spec, dict) and spec.get("kind") == "select":
+            values[role] = resolve_select_option_value(spec, str(val))
     return _prune_empty_harvest_values(values)
 
 
