@@ -290,6 +290,14 @@ GAPPED_REOPEN_COOLDOWN = timedelta(hours=6)
 GAP_PRIORITY_BURST = 8
 
 
+def _terminal_gap_clause(model=PlsSearchHarvestQuery):
+    """Rows already marked with an unresolved linked or site-total gap (must wait out cooldown)."""
+    return or_(
+        model.last_error.ilike(f"{UNRESOLVED_LINKED_GAP_PREFIX}%"),
+        model.last_error.ilike(f"{UNRESOLVED_SITE_TOTAL_GAP_PREFIX}%"),
+    )
+
+
 async def reopen_gapped_search_harvest_queries(
     db: AsyncSession,
     *,
@@ -307,10 +315,7 @@ async def reopen_gapped_search_harvest_queries(
     now = now or datetime.now(timezone.utc)
     cutoff = now - GAPPED_REOPEN_COOLDOWN
     cooled = or_(PlsSearchHarvestQuery.last_run_at.is_(None), PlsSearchHarvestQuery.last_run_at < cutoff)
-    terminal_gap = or_(
-        PlsSearchHarvestQuery.last_error.ilike(f"{UNRESOLVED_LINKED_GAP_PREFIX}%"),
-        PlsSearchHarvestQuery.last_error.ilike(f"{UNRESOLVED_SITE_TOTAL_GAP_PREFIX}%"),
-    )
+    terminal_gap = _terminal_gap_clause()
     fresh_gap = or_(PlsSearchHarvestQuery.last_error.is_(None), ~terminal_gap)
     stmt = select(PlsSearchHarvestQuery).where(
         PlsSearchHarvestQuery.source_name == SOURCE_NAME,
@@ -1054,6 +1059,9 @@ def _hot_positive_gap_clause():
     """A positive-gap row the 6h cooldown is still holding (done/split, or any status).
 
     Split parents that already have shards stay out: the shard is the row to claim.
+    Rows already marked with a terminal unresolved linked or site-total gap (e.g.
+    multi-page linked gap with no row identity such as PLC|2017) must respect the
+    6h cooldown instead of re-claiming on every tick and starving the citation backlog.
     """
     return and_(
         _remaining_gap_sql() > 0,
@@ -1062,6 +1070,7 @@ def _hot_positive_gap_clause():
         _retry_ready_clause(),
         PlsSearchHarvestQuery.status.in_(("pending", "in_progress", "done", "split")),
         ~_has_harvest_children(PlsSearchHarvestQuery),
+        or_(PlsSearchHarvestQuery.last_error.is_(None), ~_terminal_gap_clause()),
     )
 
 
