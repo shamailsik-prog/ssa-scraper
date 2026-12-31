@@ -113,6 +113,7 @@ from scraper.pls_search_harvest_core import (
     years_for_plan,
 )
 from scraper.tasks.pakistanlawsite import (
+    CaseFilePaused,
     PacingBudgetExceeded,
     PakistanLawSitePipeline,
     SOURCE_NAME,
@@ -1138,6 +1139,10 @@ SEARCH_THROTTLE_BACKOFF = timedelta(minutes=30)
 EMPTY_BODY_STREAK_KEY = "empty_body_streak"
 EMPTY_BODY_PAUSE_STREAK = 3
 EMPTY_BODY_PAUSE = timedelta(minutes=30)
+# Higher than the global streak so three consecutive empties still pause both slots
+# before one persistently empty case is retired for review.
+EMPTY_CASE_MAX_ATTEMPTS = 5
+EMPTY_AFTER_RETRIES = "empty_after_retries"
 
 # The streak and the pause are kept on the source row, shared by both login slots: the GetCaseFile
 # throttle is on the site side, and one-case citation lookups never reach three empties on their own.
@@ -1148,11 +1153,18 @@ CASE_FILE_PAUSE_REASON_KEY = "pls_case_file_pause_reason"
 
 def case_file_pause_active(cfg, *, now=None):
     """The pause-until time while a GetCaseFile empty-body pause is running, else None."""
+    from scraper.pls_grid_health import parse_iso
+
     until = str((cfg or {}).get(CASE_FILE_PAUSE_UNTIL_KEY) or "")
     if not until:
         return None
     now = now or datetime.now(timezone.utc)
-    return until if until > now.isoformat() else None
+    end = parse_iso(until)
+    if end is None:
+        return until
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return until if end > now else None
 
 
 def case_file_retry_after_seconds(value, *, now=None):
@@ -1831,7 +1843,16 @@ class SearchHarvestRunner:
         deadline = time.monotonic() + budget if budget > 0 else None
         out_of_time = False
         empty_body_stop = False
+        pagination_stop = False
         staged_this_tick = 0
+        try:
+            # The shared pipeline still records throttles; this runner keeps and stores the response.
+            self.pipeline.defer_case_file_throttles = True
+        except AttributeError:
+            pass
+        from scraper import pls_case_file_guard as guard
+
+        await guard.reset_expired_pause(self.db)
 
         # Judgments already met on an earlier page of this run: the site has served page 1's rows again as page 2,
         # and a repeated row is neither opened nor counted a second time.
@@ -1854,15 +1875,38 @@ class SearchHarvestRunner:
             else:
                 values = build_harvest_form_values(search_map, query_json, cursor)
                 page = await self.pipeline.fetch_results(search_map, values)
+        except CaseFilePaused as exc:
+            if exc.until:
+                cursor["harvest_retry_after"] = exc.until
+            query_row.cursor_json = dict(cursor)
+            query_row.status = "pending"
+            query_row.last_error = f"paused: {exc}; cursor kept"[:1000]
+            await self.db.commit()
+            return {
+                "query_key": query_row.query_key,
+                "status": query_row.status,
+                "paused": True,
+                "reason": query_row.last_error,
+                "site_total_results": query_row.site_total_results,
+                "rows_seen": int(query_row.rows_seen or 0),
+                "staged_this_tick": 0,
+            }
         except ExplicitBlock as exc:
             if "429" not in str(exc) and "503" not in str(exc):
                 raise
             page = None
             throttle_reason = str(exc)[:120]
         if throttle_reason is None:
-            throttle_reason = search_page_throttle_reason(page)
+            throttle_reason = search_page_throttle_reason(page) or guard.page_throttle_reason(page)
         if throttle_reason:
+            until = await guard.record_throttle(self.db, throttle_reason, guard.page_retry_after(page))
             mark_query_throttled(query_row, cursor, throttle_reason)
+            throttled_cursor = dict(query_row.cursor_json or {})
+            throttled_cursor["harvest_retry_after"] = until
+            query_row.cursor_json = throttled_cursor
+            if page is not None:
+                release_page_result(page)
+            await self.db.commit()
             logger.warning(
                 "PLS search harvest %s: search throttled (%s); left pending with backoff, not recorded as zero",
                 query_row.query_key,
@@ -2027,6 +2071,11 @@ class SearchHarvestRunner:
                         detail_resolved += 1
                         continue
                     route = {**route_base, "cursor": dict(cursor), "row_index": idx}
+                    prior_empty = await guard.get_case_record(self.db, detail_url)
+                    if prior_empty and prior_empty.get("state") == EMPTY_AFTER_RETRIES:
+                        # Terminal: waiting for review. Do not request this case again automatically.
+                        continue
+                    await guard.reset_expired_pause(self.db)
                     # The other login slot may have received a throttle while this tick was running.
                     active_pause = case_file_pause_active(await _source_config_fresh(self.db))
                     if active_pause:
@@ -2050,6 +2099,23 @@ class SearchHarvestRunner:
                     detail_throttle: Optional[str] = None
                     try:
                         detail = await self.pipeline.fetch_detail(detail_url)
+                    except CaseFilePaused as exc:
+                        cursor["row_index"] = idx
+                        if exc.until:
+                            cursor["harvest_retry_after"] = exc.until
+                        query_row.cursor_json = dict(cursor)
+                        query_row.status = "pending"
+                        query_row.last_error = f"paused: {exc}; cursor kept on this case"[:1000]
+                        await self.db.commit()
+                        return {
+                            "query_key": query_row.query_key,
+                            "status": query_row.status,
+                            "paused": True,
+                            "reason": query_row.last_error,
+                            "site_total_results": site_total,
+                            "rows_seen": int(rows_seen),
+                            "staged_this_tick": staged_this_tick,
+                        }
                     except ExplicitBlock as exc:
                         if "429" not in str(exc) and "503" not in str(exc):
                             raise
@@ -2060,7 +2126,17 @@ class SearchHarvestRunner:
                     if detail_throttle:
                         # A throttled detail page is not an empty or failed judgment. Stop here and
                         # retry this row later; the query stays open.
+                        cursor["row_index"] = idx
+                        await guard.mark_reopen_stop(self.db, detail_throttle)
                         mark_query_throttled(query_row, cursor, detail_throttle)
+                        shared = case_file_pause_active(await _source_config_fresh(self.db))
+                        if shared:
+                            throttled_cursor = dict(query_row.cursor_json or {})
+                            shared_dt = guard.iso(shared)
+                            own_dt = guard.iso(throttled_cursor.get("harvest_retry_after"))
+                            if shared_dt and (own_dt is None or shared_dt > own_dt):
+                                throttled_cursor["harvest_retry_after"] = shared
+                                query_row.cursor_json = throttled_cursor
                         logger.warning(
                             "PLS search harvest %s: detail throttled (%s); left pending with backoff",
                             query_row.query_key,
@@ -2088,11 +2164,13 @@ class SearchHarvestRunner:
                         result = "non_judgment_annexure"
                     case_file_meta = getattr(detail, "metadata", None) or {}
                     case_file_throttled = (
-                        str(case_file_meta.get("case_file_status") or "") == "429"
-                        or case_file_meta.get("case_file_reason") == "throttled_429"
+                        str(case_file_meta.get("case_file_status") or "") in ("429", "503")
+                        or case_file_meta.get("case_file_reason") in ("throttled_429", "throttled_503")
                     )
                     if case_file_throttled and result not in ("staged", "duplicate"):
                         result = "empty"
+                    if prior_empty and result in ("staged", "duplicate"):
+                        await guard.clear_case_record(self.db, detail_url)
                     if result in ("staged", "duplicate"):
                         drop_unmatched_gap_row(cursor, detail_url)
                     if result in ("staged", "duplicate") or detail_result_counts_as_known(result):
@@ -2148,11 +2226,66 @@ class SearchHarvestRunner:
                         release_page_result(detail)
                         meta = getattr(detail, "metadata", None) or {}
                         reason = str(meta.get("case_file_reason") or "empty_body")[:80]
+                        expired = await guard.reset_expired_pause(self.db)
+                        if expired:
+                            cursor.pop(EMPTY_BODY_STREAK_KEY, None)
                         cfg = await _source_config_fresh(self.db)
-                        streak = max(
-                            int(cursor.get(EMPTY_BODY_STREAK_KEY) or 0),
-                            int(cfg.get(EMPTY_BODY_STREAK_CONFIG_KEY) or 0),
-                        ) + 1
+                        earlier_retry = case_file_retry_after_seconds(meta.get("case_file_retry_after"))
+                        throttled_response = (
+                            str(meta.get("case_file_status") or "") in ("429", "503")
+                            or reason in ("throttled_429", "throttled_503", "usage_limit")
+                            or (earlier_retry is not None and earlier_retry > 0)
+                        )
+                        if throttled_response:
+                            await guard.mark_reopen_stop(self.db, reason if reason != "empty_body" else "throttled")
+                        else:
+                            # Only unexplained empty bodies count against this case. A site throttle
+                            # says nothing about whether the case itself has a judgment.
+                            record = dict(await guard.get_case_record(self.db, detail_url) or {})
+                            attempts = int(record.get("attempts") or 0) + 1
+                            record.update({
+                                "state": "retrying",
+                                "attempts": attempts,
+                                "detail_url": detail_url,
+                                "citation": row.get("citation"),
+                                "query_key": query_row.query_key,
+                                "page": page_idx,
+                                "row_index": idx,
+                                "case_file_status": meta.get("case_file_status"),
+                                "reason": reason,
+                                "updated_at": datetime.now(timezone.utc).isoformat(),
+                            })
+                            if attempts >= EMPTY_CASE_MAX_ATTEMPTS:
+                                record["state"] = EMPTY_AFTER_RETRIES
+                                await guard.save_case_record(self.db, detail_url, record)
+                                remember_unmatched_gap_row(
+                                    cursor, row, page=page_idx, row_index=idx,
+                                    query_key=query_row.query_key, attempt=attempts,
+                                    result=EMPTY_AFTER_RETRIES, failure=reason,
+                                )
+                                cursor.pop(EMPTY_BODY_STREAK_KEY, None)
+                                cursor.pop("harvest_retry_after", None)
+                                cursor["row_index"] = idx + 1
+                                query_row.cursor_json = dict(cursor)
+                                query_row.rows_new = rows_new
+                                # This case ends its series; the next case starts a fresh streak.
+                                await merge_source_config(
+                                    self.db, await _source_row(self.db), {EMPTY_BODY_STREAK_CONFIG_KEY: 0}
+                                )
+                                logger.warning(
+                                    "PLS search harvest %s: %s after %s empty bodies; sent to empty_after_retries for review",
+                                    query_row.query_key, detail_url, attempts,
+                                )
+                                await self.db.commit()
+                                await self._pace_sleep()
+                                continue
+                            await guard.save_case_record(self.db, detail_url, record)
+                        # The shared counter is authoritative; fall back to the cursor only for
+                        # a streak written before the shared counter existed.
+                        if EMPTY_BODY_STREAK_CONFIG_KEY in cfg:
+                            streak = int(cfg.get(EMPTY_BODY_STREAK_CONFIG_KEY) or 0) + 1
+                        else:
+                            streak = int(cursor.get(EMPTY_BODY_STREAK_KEY) or 0) + 1
                         cursor[EMPTY_BODY_STREAK_KEY] = streak
                         cursor["row_index"] = idx
                         cursor["empty_body_reason"] = reason
@@ -2164,8 +2297,8 @@ class SearchHarvestRunner:
                         # An explicit throttle or Retry-After pauses both slots at once. Only an
                         # empty body without such an instruction waits for three empties in a row.
                         explicit_throttle = (
-                            str(meta.get("case_file_status") or "") == "429"
-                            or reason in ("throttled_429", "usage_limit")
+                            str(meta.get("case_file_status") or "") in ("429", "503")
+                            or reason in ("throttled_429", "throttled_503", "usage_limit")
                         )
                         paused = (
                             streak >= EMPTY_BODY_PAUSE_STREAK
@@ -2177,9 +2310,12 @@ class SearchHarvestRunner:
                             if retry_seconds is not None and retry_seconds > 0:
                                 pause = max(pause, timedelta(seconds=retry_seconds))
                             until = (datetime.now(timezone.utc) + pause).isoformat()
-                            existing_until = case_file_pause_active(cfg)
-                            if existing_until and existing_until > until:
-                                until = existing_until
+                            cfg_locked = await guard.source_config(self.db, lock=True)
+                            existing_until = case_file_pause_active(cfg_locked)
+                            if existing_until:
+                                existing_dt = guard.iso(existing_until)
+                                if existing_dt is not None and existing_dt > datetime.fromisoformat(until):
+                                    until = existing_dt.astimezone(timezone.utc).isoformat()
                             cursor["harvest_retry_after"] = until
                             query_row.cursor_json = dict(cursor)
                             patch[CASE_FILE_PAUSE_UNTIL_KEY] = until
@@ -2237,6 +2373,15 @@ class SearchHarvestRunner:
 
             if empty_body_stop:
                 # An empty body stopped this page. Leave the cursor on that row and the query open.
+                # The next tick rereads this page, so undo this pass's counts like a time-budget stop.
+                rows_seen -= rows_counted
+                rows_known -= known_counted
+                cursor["unlinked_keys"] = unlinked_keys_snapshot
+                cursor["rows_unlinked"] = len(unlinked_keys_snapshot)
+                rows_unlinked = rows_unlinked_from_cursor(cursor)
+                query_row.rows_seen = rows_seen
+                query_row.rows_known = rows_known
+                query_row.rows_new = rows_new
                 release_page_result(page)
                 query_row.cursor_json = dict(cursor)
                 query_row.last_run_at = datetime.now(timezone.utc)
@@ -2604,11 +2749,51 @@ class SearchHarvestRunner:
             await self.db.commit()
             await self._maybe_spot_check()
             await self._pace_sleep()
-            try:
-                page = await self.pipeline.fetch_detail(nxt)
-            except Exception as exc:
-                query_row.status = "in_progress"
-                query_row.last_error = f"pagination interrupted: {exc}"[:1000]
+            page_pause = None
+            page_throttle = None
+            await guard.reset_expired_pause(self.db)
+            shared_pause = case_file_pause_active(await _source_config_fresh(self.db))
+            page = None
+            if shared_pause:
+                page_pause = CaseFilePaused(
+                    f"PLS paused until {shared_pause}: GetCaseFile backoff", until=shared_pause
+                )
+            else:
+                try:
+                    page = await self.pipeline.fetch_detail(nxt)
+                except CaseFilePaused as exc:
+                    page_pause = exc
+                except ExplicitBlock as exc:
+                    if "429" not in str(exc) and "503" not in str(exc):
+                        raise
+                    page_throttle = str(exc)[:120]
+                except Exception as exc:
+                    query_row.status = "in_progress"
+                    query_row.last_error = f"pagination interrupted: {exc}"[:1000]
+                    break
+                if page_pause is None and page_throttle is None:
+                    page_throttle = search_page_throttle_reason(page) or guard.page_throttle_reason(page)
+            if page_pause is not None:
+                if page_pause.until:
+                    cursor["harvest_retry_after"] = page_pause.until
+                query_row.cursor_json = dict(cursor)
+                query_row.status = "pending"
+                query_row.last_error = f"paused: {page_pause}; next page kept"[:1000]
+                pagination_stop = True
+                await self.db.flush()
+                break
+            if page_throttle:
+                retry_seconds = guard.page_retry_after(page)
+                until = await guard.record_throttle(self.db, page_throttle, retry_seconds)
+                mark_query_throttled(query_row, cursor, page_throttle)
+                throttled_cursor = dict(query_row.cursor_json or {})
+                throttled_cursor["harvest_retry_after"] = until
+                query_row.cursor_json = throttled_cursor
+                cursor = throttled_cursor
+                if page is not None:
+                    release_page_result(page)
+                pagination_stop = True
+                await self.db.flush()
                 break
             self.memory.note_window()
             await self._maybe_recycle_browser()
@@ -2619,11 +2804,13 @@ class SearchHarvestRunner:
                 rows_new_at_start=rows_new_at_start,
                 rows_new_after=rows_new,
                 staged_this_tick=staged_this_tick,
-                out_of_time=out_of_time,
+                out_of_time=out_of_time or empty_body_stop or pagination_stop,
             )
             if (
                 is_citation_only_query(query_row.query_json)
                 and not out_of_time
+                and not empty_body_stop
+                and not pagination_stop
                 and citation_lookup_split_applied(search_map, query_row.query_json)
             ):
                 # Only a lookup that was actually searched with Year + reporter + page is stamped.
@@ -2991,7 +3178,20 @@ async def _run_search_harvest_locked(
     cross_slot_claim = False
     source = await _source_row(db)
     try:
-        pause_until = case_file_pause_active(await _source_config_fresh(db))
+        from scraper.pls_case_file_guard import reset_expired_pause, REOPEN_THROTTLE_KEY
+
+        await reset_expired_pause(db)
+        shared_cfg = await _source_config_fresh(db)
+        pause_until = case_file_pause_active(shared_cfg)
+        reopen_state = shared_cfg.get(REOPEN_THROTTLE_KEY)
+        if not pause_until and isinstance(reopen_state, dict) and reopen_state.get("enabled") and reopen_state.get("stopped"):
+            await db.commit()
+            return {
+                "skipped": True,
+                "paused": True,
+                "slot": chosen,
+                "reason": "PLS reopen stopped on the first throttle; review before restarting",
+            }
         if pause_until:
             await db.commit()
             return {

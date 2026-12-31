@@ -33,7 +33,12 @@ def test_empty_body_pause_constants():
     assert 'cursor["row_index"] = idx' in src
     assert "empty_body_stop = True" in src
     empty_branch = src.split('if str(result or "").strip().lower().startswith("empty"):', 1)[1].split('if cursor.get(EMPTY_BODY_STREAK_KEY):', 1)[0]
-    assert 'cursor["row_index"] = idx + 1' not in empty_branch
+    # The only advance allowed inside this branch is the terminal per-case cap.
+    marker = "streak = int(cfg.get(EMPTY_BODY_STREAK_CONFIG_KEY) or 0) + 1"
+    terminal, retryable = empty_branch.split(marker, 1)
+    assert 'record["state"] = EMPTY_AFTER_RETRIES' in terminal
+    assert terminal.count('cursor["row_index"] = idx + 1') == 1
+    assert 'cursor["row_index"] = idx + 1' not in retryable
 
 
 @pytest.mark.asyncio

@@ -158,6 +158,11 @@ async def _run_tick(db, kind: _Kind, *, redis_client=None) -> Dict[str, Any]:
         return {"skipped": "PakistanLawSite source missing"}
     if source.state in ("HALTED", "DISABLED", "PAUSED") or not source.is_active:
         return {"skipped": f"source state {source.state}"}
+    from scraper.pls_case_file_guard import active_pause, source_config
+
+    until = active_pause(await source_config(db))
+    if until:
+        return {"paused": True, "reason": f"PLS paused until {until}: GetCaseFile backoff"}
     reason = await enumeration_yield_reason(db, session_lock_held=False)
     if reason:
         return {"skipped": reason}

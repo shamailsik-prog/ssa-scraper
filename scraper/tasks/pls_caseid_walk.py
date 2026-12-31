@@ -113,6 +113,26 @@ class CaseIdWalker:
         row = (await self.db.execute(select(ScraperStaging.raw_text).where(ScraperStaging.source_name == SOURCE_NAME, url_match(ScraperStaging.source_url)).limit(1))).first()
         return (row[0] if row else None) or ""
 
+    async def _stop_if_throttled(self, page) -> None:
+        """A throttled response is neither a miss nor a failed calibration."""
+        from scraper.pls_case_file_guard import active_pause, page_retry_after, page_throttle_reason, record_throttle, source_config
+        from scraper.tasks.pakistanlawsite import CaseFilePaused
+
+        reason = page_throttle_reason(page)
+        if reason:
+            until = await record_throttle(self.db, reason, page_retry_after(page))
+            release_page_result(page)
+            raise CaseFilePaused(f"PLS throttled ({reason}); paused until {until}", until=until)
+
+    async def _check_shared_pause(self) -> None:
+        from scraper.pls_case_file_guard import active_pause, reset_expired_pause, source_config
+        from scraper.tasks.pakistanlawsite import CaseFilePaused
+
+        await reset_expired_pause(self.db)
+        until = active_pause(await source_config(self.db))
+        if until:
+            raise CaseFilePaused(f"PLS paused until {until}: GetCaseFile backoff", until=until)
+
     async def calibrate(self, state: Dict[str, Any], known: Dict[str, Set[int]]) -> bool:
         """Fetch two held judgments; each must come back as the judgment we hold (its own text), or,
         where we hold no text for it, read as a judgment page."""
@@ -121,7 +141,9 @@ class CaseIdWalker:
         samples = sorted(known[densest])[:2]
         results = []
         for serial in samples:
+            await self._check_shared_pause()
             page = await self.pipeline.fetch_detail(case_url(settings.PLS_BASE_URL, densest, serial))
+            await self._stop_if_throttled(page)
             text = page_text(page)
             held = await self._held_text(densest, serial)
             if held:
@@ -191,7 +213,9 @@ class CaseIdWalker:
                     break
                 first_serial = first_serial or serial
                 url = case_url(settings.PLS_BASE_URL, key, serial)
+                await self._check_shared_pause()
                 page = await self.pipeline.fetch_detail(url)
+                await self._stop_if_throttled(page)
                 self.stats["probes"] += 1
                 text = page_text(page)
                 hit = looks_like_case_page(text, year, raw_html=page.html)
@@ -235,6 +259,12 @@ async def run_caseid_walk(db, *, probes: Optional[int] = None, redis_client=None
         return {"skipped": "PakistanLawSite source missing"}
     if source.state in ("HALTED", "DISABLED", "PAUSED") or not source.is_active:
         return {"skipped": f"source state {source.state}"}
+    from scraper.pls_case_file_guard import active_pause, reset_expired_pause, source_config
+
+    await reset_expired_pause(db)
+    until = active_pause(await source_config(db))
+    if until:
+        return {"paused": f"PLS paused until {until}: GetCaseFile backoff"}
     if partition and not all(dispatch_saturated(dict(source.config_json or {}), shard) for shard in (0, 1)):
         # the grid shards come first: the second walk takes a login only while both grid laps find nothing new
         return {"skipped": "the citation grid has work; the second walk leaves this login to it"}

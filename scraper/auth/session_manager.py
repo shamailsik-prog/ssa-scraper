@@ -695,6 +695,14 @@ def classify_case_file_response(status, body) -> str:
         code = None
     if code == 429 or '"throttled":true' in low.replace(" ", "") or "too quickly" in low:
         return "throttled_429"
+    if code == 503:
+        return "throttled_503"
+    if code in (None, 200):
+        visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", " ", low, flags=re.DOTALL)
+        normalised = " ".join(re.sub(r"<[^>]+>", " ", visible).split())
+        # Short block pages are throttles; a full judgment may mention a rate limit in passing.
+        if len(normalised) <= 2000 and re.search(r"too many requests|rate[\s_-]*limit(?:ed|ing|s)?\b", normalised):
+            return "throttled_429"
     if code in (401, 403) or "/login/mainpage" in low or "session has expired" in low:
         return "session_error"
     if any(k in low for k in ("daily limit", "usage limit", "quota", "limit exceeded", "subscription")):
@@ -1359,7 +1367,9 @@ class PlaywrightBrowser:
                     metadata["case_file_status"] = None
                 retry_after = None
                 try:
-                    retry_after = (last.headers or {}).get("retry-after")
+                    from scraper.pls_case_file_guard import retry_after_header
+
+                    retry_after = retry_after_header(last.headers)
                 except Exception:
                     retry_after = None
                 if retry_after:
@@ -1374,6 +1384,12 @@ class PlaywrightBrowser:
         status = resp.status if resp else 200
         ctype = (resp.headers.get("content-type", "") if resp else "")
         requested_url = url
+        if resp is not None and status in (429, 503):
+            from scraper.pls_case_file_guard import retry_after_header
+
+            outer_retry = retry_after_header(resp.headers)
+            if outer_retry:
+                metadata["retry_after"] = str(outer_retry)[:40]
         final_url = self._page.url
         metadata["requested_url"] = requested_url
         metadata["final_url"] = final_url
