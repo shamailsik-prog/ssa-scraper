@@ -473,6 +473,12 @@ async def download_pdf(
         "Accept-Language": "en-US,en;q=0.9",
     }
 
+    is_pls = "pakistanlawsite" in url.lower()
+    if is_pls:
+        from scraper.pls_account_limit import before_pls_request
+
+        await before_pls_request("pdf")
+
     try:
         # Use stream=True pattern for large PDFs - prevents buffering entire file in memory at HTTP layer
         async with client.stream(
@@ -482,6 +488,19 @@ async def download_pdf(
             timeout=httpx.Timeout(timeout, connect=30.0),
             headers=headers,
         ) as response:
+
+            if is_pls and response.status_code in (429, 503):
+                from scraper.pls_account_limit import record_account_throttle
+                from scraper.pls_case_file_guard import parse_retry_after, retry_after_header
+                from scraper.tasks.pakistanlawsite import CaseFilePaused
+
+                until = await record_account_throttle(
+                    f"HTTP {response.status_code}", parse_retry_after(retry_after_header(response.headers))
+                )
+                raise CaseFilePaused(
+                    f"PLS throttled (HTTP {response.status_code}); paused until {until}",
+                    until=until, kind="pdf", rate_limited=True,
+                )
 
             # Status check - will raise for 4xx/5xx but we want custom message
             try:
@@ -577,6 +596,10 @@ async def download_pdf(
         logger.error(msg)
         raise PDFDownloadError(msg) from e
     except Exception as e:
+        from scraper.tasks.pakistanlawsite import CaseFilePaused
+
+        if isinstance(e, CaseFilePaused):
+            raise
         msg = f"Unexpected error downloading PDF from {url}: {e}"
         logger.error(msg, exc_info=True)
         raise PDFDownloadError(msg) from e

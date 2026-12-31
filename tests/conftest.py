@@ -291,3 +291,46 @@ def pytest_collection_modifyitems(config, items):
             continue
         group = pathlib.Path(item.fspath).stem
         item.add_marker(pytest.mark.xdist_group(group))
+
+@pytest.fixture(autouse=True)
+def _fast_pls_account_spacing(monkeypatch):
+    """Simulate the PLS spacing wait without sleeping in real time.
+
+    The limiter stays enabled: only the wait is replaced, by moving recorded fetch times
+    back as if that many seconds had passed. Pauses, caps and cool-downs remain.
+    """
+    from datetime import timedelta
+
+    from sqlalchemy.exc import DBAPIError
+
+    from scraper import pls_account_limit as account
+    from scraper import pls_case_file_guard as guard
+
+    async def _shift(db, delay, commit):
+        cfg = await guard.source_config(db, lock=True)
+        if account.ACCOUNT_KEY in cfg:
+            state = dict(cfg[account.ACCOUNT_KEY] or {})
+            shifted = []
+            for value in state.get("fetches") or []:
+                parsed = guard.iso(value)
+                shifted.append((parsed - timedelta(seconds=delay + 0.05)).isoformat() if parsed else value)
+            state["fetches"] = shifted
+            await guard.write_config(db, {account.ACCOUNT_KEY: state})
+        if commit:
+            await db.commit()
+        else:
+            await db.flush()
+
+    async def _wait(delay):
+        bound = account._bound_db.get()
+        try:
+            async with SessionLocal() as session:
+                await session.execute(text("SET LOCAL lock_timeout = '1500ms'"))
+                await _shift(session, delay, True)
+        except DBAPIError as exc:
+            if bound is None or "lock timeout" not in str(exc).lower():
+                raise
+            await _shift(bound, delay, True)
+
+    monkeypatch.setattr(account, "_spacing_wait", _wait)
+    yield

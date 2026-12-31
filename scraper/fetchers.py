@@ -153,10 +153,28 @@ class HttpFetcher:
         attempts = max(1, settings.SCRAPER_RETRY_ATTEMPTS)
         last_exc: Optional[Exception] = None
         limit = max_bytes or settings.PDF_MAX_SIZE_MB * 1024 * 1024
+        is_pls = "pakistanlawsite" in str(safe).lower()
         for attempt in range(attempts):
+            if is_pls:
+                from scraper.pls_account_limit import before_pls_request
+
+                await before_pls_request("http")
             started = datetime.now(timezone.utc)
             try:
                 async with self._client.stream(method, safe, headers=headers, data=data) as resp:
+                    if is_pls and resp.status_code in (429, 503):
+                        from scraper.pls_account_limit import record_account_throttle
+                        from scraper.pls_case_file_guard import parse_retry_after, retry_after_header
+
+                        until = await record_account_throttle(
+                            f"HTTP {resp.status_code}", parse_retry_after(retry_after_header(resp.headers))
+                        )
+                        from scraper.tasks.pakistanlawsite import CaseFilePaused
+
+                        raise CaseFilePaused(
+                            f"PLS throttled (HTTP {resp.status_code}); paused until {until}",
+                            until=until, kind="http", rate_limited=True,
+                        )
                     chunks = bytearray()
                     async for chunk in resp.aiter_bytes(64 * 1024):
                         chunks.extend(chunk)

@@ -1636,6 +1636,10 @@ class PlaywrightBrowser:
             metadata = dict(metadata or {})
             metadata["search_throttled_status"] = throttled[0]
             logger.warning("submit_search saw HTTP %s on slot %s; search treated as throttled", throttled[0], self.slot_number)
+            if "pakistanlawsite" in str(self.base_url or "").lower():
+                from scraper.pls_account_limit import record_account_throttle
+
+                await record_account_throttle(f"HTTP {throttled[0]}")
         return PageResult(url=self._page.url, html=html_text, status=200, metadata=metadata)
 
     async def live_search_form_html(self) -> str:

@@ -381,7 +381,7 @@ async def check_statute_sections(
                 browser = browsers.get(source.source_name)
                 if browser is None:
                     browser = browsers[source.source_name] = await browser_factory(source, allow_private_for_tests=allow_private_for_tests)
-                page_text, where = await _page_text_in_browser(browser, safe_url, policy=lambda u: check_url_policy(u, list(source.allow_list or []), document_cdn_hosts=list(source.document_cdn_hosts or []), allow_private_for_tests=allow_private_for_tests))
+                page_text, where = await _bound_page_text(db, browser, safe_url, policy=lambda u: check_url_policy(u, list(source.allow_list or []), document_cdn_hosts=list(source.document_cdn_hosts or []), allow_private_for_tests=allow_private_for_tests))
             except ExplicitBlock as exc:
                 await _halt_public_source(db, source, str(exc))
                 _record(db, kind="statute_section", label=label, url=prov.source_url, result="unreachable", detail=f"block, source halted: {str(exc)[:300]}", record_id=section.id)
@@ -411,6 +411,16 @@ async def check_statute_sections(
                 logger.debug("spot check: browser close: %s", exc)
     await db.flush()
     return results
+
+
+async def _bound_page_text(db, browser, url: str, *, policy=None) -> tuple[str, str]:
+    from scraper.pls_account_limit import bind_db, unbind_db
+
+    bound = bind_db(db)
+    try:
+        return await _page_text_in_browser(browser, url, policy=policy)
+    finally:
+        unbind_db(bound)
 
 
 _DOWNLOAD_STATUS_RE = re.compile(r"HTTP (\d{3}) on download")

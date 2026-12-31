@@ -239,8 +239,12 @@ def _shared_pls_guard(kind: str):
             source_name = None
             if source is not None:
                 from sqlalchemy import inspect as sa_inspect
+                from sqlalchemy.exc import NoInspectionAvailable
 
-                source_name = sa_inspect(source).dict.get("source_name")
+                try:
+                    source_name = sa_inspect(source).dict.get("source_name")
+                except NoInspectionAvailable:
+                    source_name = getattr(source, "source_name", None)
                 if source_name is None and isinstance(db, AsyncSession):
                     await db.refresh(source, ["source_name"])
                     source_name = source.source_name
@@ -267,6 +271,7 @@ def _shared_pls_guard(kind: str):
                     until=block.get("until"), kind=kind, rate_limited=True,
                 )
             token = account.mark_reserved()
+            call_bound = account.bind_db(db)
             try:
                 result = await fn(self, *args, **kwargs)
             except ExplicitBlock as exc:
@@ -278,6 +283,7 @@ def _shared_pls_guard(kind: str):
                     raise CaseFilePaused(f"PLS throttled ({msg[:120]}); paused until {until}", until=until, kind=kind) from exc
                 raise
             finally:
+                account.unbind_db(call_bound)
                 account.reset_reservation(token)
 
             if kind != "download":

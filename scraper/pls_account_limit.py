@@ -26,7 +26,7 @@ EARLY_429_REQUESTS = 5
 CLEAN_HOURS_BEFORE_STEP_UP = 3
 MAX_SPACING_WAIT_SECONDS = 130
 
-_reserved: contextvars.ContextVar[bool] = contextvars.ContextVar("pls_account_reserved", default=False)
+_reserved: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar("pls_account_reserved", default=None)
 _bound_db: contextvars.ContextVar[Any] = contextvars.ContextVar("pls_account_bound_db", default=None)
 
 
@@ -35,6 +35,34 @@ def _now(now: Optional[datetime] = None) -> datetime:
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     return now
+
+
+DEFAULT_CONFIG = {
+    "base_rate_per_hour": DEFAULT_RATE,
+    "min_spacing_seconds": MIN_SPACING_SECONDS,
+    "cooldown_every": COOLDOWN_EVERY,
+    "cooldown_minutes": COOLDOWN_MINUTES,
+    "early_429_requests": EARLY_429_REQUESTS,
+    "clean_hours_before_step_up": CLEAN_HOURS_BEFORE_STEP_UP,
+}
+
+
+def setting(cfg: Optional[Dict[str, Any]], name: str, *, state: Optional[Dict[str, Any]] = None) -> int:
+    raw = state if state is not None else (cfg or {}).get(ACCOUNT_KEY)
+    default = DEFAULT_CONFIG[name]
+    if isinstance(raw, dict) and raw.get(name) is not None:
+        try:
+            value = int(raw[name])
+        except (TypeError, ValueError):
+            return default
+        if value < 1:
+            return default
+        if name == "min_spacing_seconds":
+            return max(MIN_SPACING_SECONDS, value)
+        if name == "base_rate_per_hour":
+            return min(DEFAULT_RATE, value)
+        return value
+    return default
 
 
 def account_state(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -101,12 +129,15 @@ def unbind_db(token) -> None:
 
 
 def mark_reserved():
-    return _reserved.set(True)
+    # A mutable holder is shared with child tasks: asyncio.wait_for copies the context,
+    # so a plain boolean would let a retried browser operation reuse the same reservation.
+    return _reserved.set({"available": True, "at": _now()})
 
 
 def consume_reservation() -> bool:
-    if _reserved.get():
-        _reserved.set(False)
+    holder = _reserved.get()
+    if holder and holder.get("available"):
+        holder["available"] = False
         return True
     return False
 
@@ -128,6 +159,9 @@ async def note_pause_end(db, cfg: Dict[str, Any], *, now: datetime) -> Dict[str,
         state["pause_ended_at"] = ended
         state["requests_since_pause_end"] = 0
         state["clean_since"] = ended
+        legacy = cfg.get("pls_reopen_throttle")
+        if not state.get("last_429_at") and isinstance(legacy, dict) and legacy.get("stopped"):
+            state["last_429_at"] = str(legacy.get("stopped_at") or ended)
         await write_config(db, {ACCOUNT_KEY: state, PAUSE_KEY: "", "pls_case_file_pause_reason": "", "pls_empty_body_streak": 0})
         cfg = dict(cfg)
         cfg[ACCOUNT_KEY] = state
@@ -144,7 +178,7 @@ def _step_up_if_clean(state: Dict[str, Any], *, now: datetime) -> bool:
     if clean is None:
         state["clean_since"] = now.isoformat()
         return False
-    if now - clean < timedelta(hours=CLEAN_HOURS_BEFORE_STEP_UP):
+    if now - clean < timedelta(hours=setting(None, "clean_hours_before_step_up", state=state)):
         return False
     if int(state.get("rate_level") or 0) > 0:
         state["rate_level"] = int(state["rate_level"]) - 1
@@ -175,7 +209,8 @@ def account_block(cfg: Dict[str, Any], *, now: Optional[datetime] = None) -> Opt
     if len(recent) >= rate:
         blocks.append((recent[len(recent) - rate] + timedelta(hours=1), "account hourly limit"))
     if fetches:
-        nxt = fetches[-1] + timedelta(seconds=spacing_seconds(rate))
+        gap = max(spacing_seconds(rate), float(setting(cfg, "min_spacing_seconds")))
+        nxt = fetches[-1] + timedelta(seconds=gap)
         if nxt > now:
             blocks.append((nxt, "account spacing"))
     if not blocks:
@@ -203,8 +238,8 @@ async def _reserve_on(db, kind: str, *, now: datetime, commit: bool) -> Optional
         recent.append(now.isoformat())
         state["fetches"] = recent
         count = int(state.get("batch_count") or 0) + 1
-        if count >= COOLDOWN_EVERY:
-            state["cooldown_until"] = (now + timedelta(minutes=COOLDOWN_MINUTES)).isoformat()
+        if count >= setting(cfg, "cooldown_every"):
+            state["cooldown_until"] = (now + timedelta(minutes=setting(cfg, "cooldown_minutes"))).isoformat()
             count = 0
         state["batch_count"] = count
         if state.get("requests_since_pause_end") is not None:
@@ -238,7 +273,7 @@ async def reserve_account_fetch(kind: str = "page", *, now: Optional[datetime] =
             bound = _bound_db.get()
             if bound is None or "lock timeout" not in message:
                 raise
-            block = await _reserve_on(bound, kind, now=now, commit=False)
+            block = await _reserve_on(bound, kind, now=now, commit=True)
         delay = None
         if block and block.get("until") and not block.get("stopped"):
             end = iso(block["until"])
@@ -252,11 +287,15 @@ async def reserve_account_fetch(kind: str = "page", *, now: Optional[datetime] =
             and 0 < delay <= MAX_SPACING_WAIT_SECONDS
             and waited + delay <= MAX_SPACING_WAIT_SECONDS
         ):
-            await asyncio.sleep(delay)
+            await _spacing_wait(delay)
             waited += delay
             now = _now()
             continue
         return block
+
+
+async def _spacing_wait(delay: float) -> None:
+    await asyncio.sleep(delay)
 
 
 async def db_locked(db):
@@ -304,7 +343,7 @@ async def _record_on(db, reason: str, retry_after: Optional[float], *, now: date
     cfg = await source_config(db, lock=True)
     state = account_state(cfg)
     since_end = state.get("requests_since_pause_end")
-    early = since_end is not None and int(since_end) <= EARLY_429_REQUESTS
+    early = since_end is not None and int(since_end) <= setting(cfg, "early_429_requests")
     level = int(state.get("escalation_level") or 0)
     if early:
         level = min(level + 1, len(PAUSE_HOURS) - 1) if state.get("last_429_at") else 0
@@ -348,4 +387,4 @@ async def record_account_throttle(reason: str, retry_after: Optional[float] = No
         bound = _bound_db.get()
         if bound is None or "lock timeout" not in str(exc).lower():
             raise
-        return await _record_on(bound, reason, retry_after, now=now, commit=False)
+        return await _record_on(bound, reason, retry_after, now=now, commit=True)

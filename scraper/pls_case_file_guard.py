@@ -153,7 +153,19 @@ async def reset_expired_pause(db: Any, *, now: Optional[datetime] = None) -> boo
     raw = cfg.get(PAUSE_KEY)
     end = iso(raw)
     if raw and end is not None and end <= now:
-        await write_config(db, {PAUSE_KEY: "", PAUSE_REASON_KEY: "", STREAK_KEY: 0})
+        from scraper.pls_account_limit import ACCOUNT_KEY, account_state
+
+        # Preserve the moment the pause ended: a 429 soon afterwards must escalate.
+        state = account_state(cfg)
+        ended = end.isoformat()
+        if state.get("pause_ended_at") != ended:
+            state["pause_ended_at"] = ended
+            state["requests_since_pause_end"] = 0
+            state["clean_since"] = ended
+        legacy = cfg.get(REOPEN_THROTTLE_KEY)
+        if not state.get("last_429_at") and isinstance(legacy, dict) and legacy.get("stopped"):
+            state["last_429_at"] = str(legacy.get("stopped_at") or ended)
+        await write_config(db, {PAUSE_KEY: "", PAUSE_REASON_KEY: "", STREAK_KEY: 0, ACCOUNT_KEY: state})
         await db.commit()
         return True
     return False
