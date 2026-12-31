@@ -1260,19 +1260,27 @@ def test_reconcile_does_not_reappend_a_cut_second_act():
     assert "Conciliation Court" in blob
 
 
-def test_other_assembly_extract_is_not_cut_by_this_guard():
+def test_other_assembly_extract_splits_only_an_identified_act():
     from scraper.extractors.deterministic import extract_statute_deterministic
 
-    extracted = extract_statute_deterministic(
+    meta = {
+        "source_name": "NationalAssembly",
+        "url": "https://www.na.gov.pk/uploads/documents/two-act.pdf",
+        "act_title": CONCILIATION_NAME,
+    }
+    extracted = extract_statute_deterministic(html=None, text=TWO_ACT_PDF, source_meta=meta)
+    blob = "\n".join((s.get("section_text") or "") for s in extracted["sections"])
+    assert "Conciliation Courts" in blob
+    assert "Headquarters of the Authority" not in blob
+    assert "New Mirpur" not in blob
+
+    # Without a target, extraction does not guess which Act to keep.
+    unresolved = extract_statute_deterministic(
         html=None,
         text=TWO_ACT_PDF,
-        source_meta={
-            "source_name": "NationalAssembly",
-            "url": "https://www.na.gov.pk/uploads/documents/two-act.pdf",
-            "act_title": CONCILIATION_NAME,
-        },
+        source_meta={"source_name": "NationalAssembly", "url": meta["url"]},
     )
-    blob = "\n".join((s.get("section_text") or "") for s in extracted["sections"])
+    blob = "\n".join((s.get("section_text") or "") for s in unresolved["sections"])
     assert "Headquarters of the Authority" in blob or "New Mirpur" in blob
 
 

@@ -7,7 +7,8 @@ Checks, each of which *holds* or *flags* and never hides, quarantines or deletes
 * source-Act guard: the Act named by the source document's own short-title clause must
   match the stored short title and year;
 * incomplete-Act guard: an Act that starts at a schedule, or has no section 1, or
-  has no short title while a schedule is present, is held;
+  has no short title while a schedule is present, or stores schedule material
+  under the number 1, is held;
 * duplicate section numbers are held by the same section-number guard as gaps.
 
 A held staging row goes back to `pending` with the reason recorded in
@@ -94,7 +95,7 @@ def _title_for_compare(name: Optional[str], *, drop_trailing_year: bool = False)
     """
     text = _FOOTNOTE_RE.sub(" ", name or "")
     # OCR split a year: "201 6" -> "2016".
-    text = re.sub(r"\b((?:1[6-9]|20)\d)\s+(\d)\b", r"", text)
+    text = re.sub(r"\b((?:1[6-9]|20)\d)\s+(\d)\b", lambda m: m.group(1) + m.group(2), text)
     text = _MARGIN_WORDS_RE.sub(" ", text)
     text = text.replace("&", " and ")
     text = re.sub(r"\bbaluchistan\b", "balochistan", text, flags=re.IGNORECASE)
@@ -198,6 +199,62 @@ def titles_match(a: str, b: str) -> bool:
     return False
 
 
+def _act_identity(name: Optional[str]) -> Optional[tuple[str, int, int]]:
+    """(instrument kind, Act number, year) from a numbered citation in the stored name."""
+    if not name:
+        return None
+    ms = list(re.finditer(
+        r"\b(act|ordinance|ord\.?|regulation)\s*,?\s*(?:no\.?\s*)?"
+        r"([ivxlcdm]+|\d{1,3})\s*(?:of|,)?\s*((?:1[6-9]|20)\d{2})\b",
+        name, re.IGNORECASE,
+    ))
+    if not ms:
+        return None
+    m = ms[-1]
+    raw = m.group(2).upper()
+    if raw.isdigit():
+        number = int(raw)
+    else:
+        values = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+        number = 0
+        for i, c in enumerate(raw):
+            v = values[c]
+            number += -v if i + 1 < len(raw) and values[raw[i + 1]] > v else v
+    kind = m.group(1).casefold().rstrip(".")
+    if kind == "ord":
+        kind = "ordinance"
+    return kind, number, int(m.group(3))
+
+
+def _near_duplicate_name(a: Optional[str], b: Optional[str]) -> bool:
+    """Near-identical names carrying the same Act number and citation year."""
+    ia, ib = _act_identity(a), _act_identity(b)
+    if ia is None or ia != ib:
+        return False
+    wa = re.findall(r"[a-z0-9]+", _strip_act_citation(a or "").casefold())
+    wb = re.findall(r"[a-z0-9]+", _strip_act_citation(b or "").casefold())
+    if wa[:1] == ["the"]:
+        wa = wa[1:]
+    if wb[:1] == ["the"]:
+        wb = wb[1:]
+    if wa == wb:
+        return True
+    # Different ordinals or numbers name different instruments.
+    distinctive = {
+        "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
+        "ninth", "tenth", "amendment", "amendments", "repeal", "repealing", "not", "non",
+    }
+    if [w for w in wa if w in distinctive or any(c.isdigit() for c in w)] != [
+        w for w in wb if w in distinctive or any(c.isdigit() for c in w)
+    ]:
+        return False
+    ka, kb = "".join(wa), "".join(wb)
+    if min(len(ka), len(kb)) < 12:
+        return False
+    cap = 2 if min(len(ka), len(kb)) < 30 else 3
+    return _edit_distance(ka, kb, cap) <= cap
+
+
 def find_normalized_duplicates(
     name: Optional[str],
     year: Optional[int],
@@ -206,7 +263,8 @@ def find_normalized_duplicates(
     *,
     exclude_id: Any = None,
 ) -> list[Any]:
-    """Ids of candidate rows (id, name, year, jurisdiction) with the same normalized key."""
+    """Ids of candidate rows (id, name, year, jurisdiction) with the same normalized key,
+    or a near-identical title with the same Act number, year and jurisdiction."""
     key = duplicate_key(name, year, jurisdiction)
     if not key[0]:
         return []
@@ -214,7 +272,10 @@ def find_normalized_duplicates(
     for cid, cname, cyear, cjuris in candidates:
         if exclude_id is not None and cid == exclude_id:
             continue
-        if duplicate_key(cname, cyear, cjuris) == key:
+        other = duplicate_key(cname, cyear, cjuris)
+        if other == key:
+            hits.append(cid)
+        elif other[1:] == key[1:] and _near_duplicate_name(name, cname):
             hits.append(cid)
     return hits
 
@@ -268,6 +329,50 @@ def _is_schedule_text(text: str) -> bool:
     return bool(re.match(r"^\s*(?:the\s+)?(?:schedule|annex|annexure|appendix)\b", text or "", re.IGNORECASE))
 
 
+_OPENING_SECTION_RE = re.compile(
+    r"\bshort\s*title\b"
+    r"|\b(?:may|shall)\s+(?:be\s+)?(?:called|callcd|cited|known\s+as)\b"
+    r"|\bcited\s+as\b"
+    r"|\b(?:title|commencement|preliminary)\b",
+    re.IGNORECASE,
+)
+_FIRST_SCHEDULE_HEADER_RE = re.compile(
+    r"^[ \t]*(?:[\[(][ \t]*)?(?:"
+    r"(?:the[ \t]+)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)"
+    r"[ \t]+(?:schedule|statutes|regulations)"
+    r"|(?:the[ \t]+)?schedule(?:[ \t]*[-:\u2013]?[ \t]*(?:[IVX]+|\d+|[A-Z]))?"
+    r"|(?:the[ \t]+)?(?:annex(?:ure)?|appendix)"
+    r")[ \t]*[\])]?[ \t]*[.:]?[ \t]*$",
+    re.IGNORECASE,
+)
+
+
+def _schedule_as_section_one(rows: Sequence[Any]) -> bool:
+    """Section 1 is schedule material, even though it carries the number 1.
+
+    Schedules restart their own numbering. When extraction labels the first
+    schedule item as section 1, the item usually follows the end of the Act.
+    Require several preceding numbered sections so a stray misplaced row does
+    not hold. A genuine opening clause is exempt, wherever it appears.
+    """
+    preceding: set[int] = set()
+    for s in rows:
+        label = _section_label(s).rstrip(".")
+        body = _section_body(s)
+        title = str(s.get("section_title") or "") if isinstance(s, dict) else ""
+        if label == "1" and isinstance(s, dict):
+            opening = title + "\n" + body[:500]
+            first_line = body.lstrip().split("\n", 1)[0]
+            explicit = bool(_FIRST_SCHEDULE_HEADER_RE.match(title) or
+                            _FIRST_SCHEDULE_HEADER_RE.match(first_line))
+            if (len(preceding) >= 3 or explicit) and not _OPENING_SECTION_RE.search(opening):
+                return True
+        n = _section_int(label)
+        if n is not None and n >= 2:
+            preceding.add(n)
+    return False
+
+
 def incomplete_act_problems(sections: Sequence[Any], source_text: Optional[str]) -> list[str]:
     """An Act that starts at a schedule, or has no short title, or has no section 1.
 
@@ -301,6 +406,8 @@ def incomplete_act_problems(sections: Sequence[Any], source_text: Optional[str])
     ) or bool(re.search(r"(?m)^\s*SCHEDULE\b", joined))
     if not has_short_title and has_schedule:
         problems.append("incomplete_act: no short title")
+    if _schedule_as_section_one(rows):
+        problems.append("incomplete_act: section 1 contains schedule material or misplaced later text")
     return problems
 
 
@@ -313,15 +420,71 @@ def _is_distribution_section(s: Any) -> bool:
 
 
 
+_SCHEDULE_BOUNDARY_RE = re.compile(
+    r"^\s*(?:the\s+)?(?:(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+)?"
+    r"(?:schedule|annex|annexure|appendix)\s*(?:[\-\u2013:]?\s*(?:[IVX]+|\d+|[A-Z]))?\s*[.:]?\s*$",
+    re.IGNORECASE,
+)
+
+
+_MARGIN_HEADING_RE = re.compile(
+    r"^([A-Z][A-Za-z,'()/& ]{1,70}?)(?:\.\s*|\s+-\s*|\s+)(\d{1,3})"
+    r"\s*(?:[.:]\s*|\s*-\s+)(?=[A-Z(\"\u201c]|\(\s*\d)(.*)$"
+)
+
+
+def _inline_heading(lines: list[str], i: int, expected: int) -> Optional[int]:
+    """Recognise a heading for the expected next section on line i."""
+    line = lines[i]
+    if str(expected) not in line:
+        return None
+    m = re.match(r"^\s*(\d{1,3})\s*[\.\-]\s+\S", line)
+    if m and int(m.group(1)) == expected:
+        return expected
+
+    # "27 Chairperson, members..." : no dot or dash. Require a capitalised
+    # heading and evidence of a section body, not a bare number or a unit.
+    bare = re.match(r"^\s*(\d{1,3})[ \t]+([A-Z][A-Za-z].*)$", line)
+    if bare and int(bare.group(1)) == expected:
+        words = bare.group(2)
+        if re.match(r"(?:Rs\.?|Rupees|Years?|Months?|Days?|Percent|January|February|March|April|May|June|July|August|September|October|November|December)\b", words, re.I):
+            return None
+        context = " ".join(x.strip() for x in lines[i:i + 3])
+        if re.search(r"(?:\.[\-\u2013]|[\-\u2013.]{1,2}\s|[.:]\s*$|\b(?:shall|may|means|is|are|no|every|the)\b)", context, re.I):
+            prev = next((x.strip() for x in reversed(lines[:i]) if x.strip()), "")
+            if not prev or re.search(r"[.;:!?\]\)\u201d\"\u2019]\s*\|?\s*$", prev) or prev.isupper():
+                return expected
+
+    # Margin layout: "Establishment of 3: (1) The Government may..." and
+    # "Administration of 5. The administration...", "Board of - 6.(1) The Board...".
+    cleaned = re.sub(r"^\s*[|!.:_\s]+", "", line)
+    margin = _MARGIN_HEADING_RE.match(cleaned)
+    if margin and int(margin.group(2)) == expected:
+        heading, body = margin.group(1).strip(), margin.group(3).strip()
+        if re.search(
+            r"\b(?:section|sections|sec|article|articles|rule|rules|clause|act|acts|ordinance|order|no|number|chapter|part|schedule|under|of\s+the\s+year)\s*$",
+            heading, re.I,
+        ):
+            return None
+        if body:
+            return expected
+    return None
+
+
 def _headings_inside_stored_text(sections: Sequence[Any]) -> set[int]:
     """Section headings that sit inside another numbered section because the split missed them.
 
-    A line-start heading counts only when it continues the host section's own numbering
+    A heading counts only when it continues the host section's own numbering
     (host 9 then 10, or the next heading after one already found). Schedule serials,
     footnote numbers and substituted text of another law do not continue that sequence,
-    so they do not fill a gap.
+    so they do not fill a gap. A heading may omit the dot ("27 Chairperson...") or
+    follow a margin note ("Establishment of 3: (1) The Government...").
     """
     found: set[int] = set()
+    stored = {
+        n for n in (_section_int(_section_label(s)) for s in sections or [])
+        if n is not None
+    }
     for s in sections or []:
         if _is_distribution_section(s):
             continue
@@ -332,13 +495,36 @@ def _headings_inside_stored_text(sections: Sequence[Any]) -> set[int]:
         if host is None:
             continue
         expected = host + 1
+        in_schedule = False
         lines = _section_body(s).splitlines()
         for i, line in enumerate(lines):
-            m = re.match(r"^\s*(\d{1,3})\s*[\.\-]\s+\S", line)
-            if not m:
+            was_schedule = in_schedule
+            if _SCHEDULE_BOUNDARY_RE.match(line) or re.match(
+                r"^\s*(?:the\s+)?(?:(?:first|second|third|fourth|fifth)\s+)?SCHEDULE\b", line, re.I
+            ):
+                in_schedule = True
+            if not any(ch.isdigit() for ch in line):
                 continue
-            n = int(m.group(1))
-            if n != expected:
+            punctuated = re.match(r"^\s*(\d{1,3})\s*[\.\-]\s+\S", line)
+            old_style = bool(punctuated and int(punctuated.group(1)) == expected)
+            n = expected if old_style else None
+            if n is None and not was_schedule and i > 0:
+                n = _inline_heading(lines, i, expected)
+                if n is None:
+                    # The host may repeat a later section that is also stored
+                    # separately (section 2 holding 3, 4, 5, 6 while 4 is stored
+                    # on its own). Advance only over such an actual heading.
+                    if punctuated:
+                        repeated = int(punctuated.group(1))
+                        if repeated == expected and repeated in stored:
+                            continue
+                    margin = _MARGIN_HEADING_RE.match(re.sub(r"^\s*[|!.:_\s]+", "", line))
+                    if margin:
+                        repeated = int(margin.group(2))
+                        if repeated == expected and repeated in stored:
+                            expected += 1
+                            continue
+            if n is None:
                 continue
             if ".." in line:
                 continue
@@ -429,6 +615,18 @@ def _called_sentence(rest: str) -> str:
     stop = _TITLE_STOP_RE.search(rest)
     if stop:
         ends.append(stop.start())
+    # The next subsection can follow on the same line, with a damaged marker:
+    # "Act, 2) It extends...", "Act, 1879: ... Nothing herein contained...",
+    # "Act, 1901 (2) it extends...".
+    after_year = re.search(
+        r"\b(?:act|ordinance|regulation|rules|code|order)\b[\s,.:]*"
+        r"(?:(?:1[6-9]|20)\d{2}[\s,.:]*)?"
+        r"(?=\(?\s*(?:2|ii|b)\s*\)\s*(?:it|this|these|they|shall)\b"
+        r"|\d+\s*\*|(?:it|this\s+act)\s+(?:extends|shall\s+(?:extend|come))\b)",
+        rest, re.IGNORECASE,
+    )
+    if after_year:
+        ends.append(after_year.end())
     nl = re.search(r"\n\s*(?:\(\s*2\s*\)|2\.)", rest)
     if nl:
         ends.append(nl.start())
@@ -474,6 +672,118 @@ class SourceMatch:
     detail: str = ""
 
 
+# Margin notes that PDF extraction places inside a title. Removed only in the
+# fallback comparison, and only when the other title does not contain those words.
+_TITLE_FILLER = {
+    "the", "of", "and", "for", "in", "on", "to", "a", "an", "act", "acts",
+    "ordinance", "no",
+}
+_TITLE_PLACES = [
+    "azad jammu and kashmir", "azad kashmir", "islamic republic of pakistan",
+    "balochistan", "baluchistan", "sindh", "punjab", "khyber pakhtunkhwa",
+    "gilgit baltistan",
+]
+_DISTINCTIVE_TITLE_WORDS = {
+    "amendment", "amendments", "amended", "repeal", "repealing", "second", "third",
+    "fourth", "fifth", "first", "sixth", "seventh", "rules", "regulation", "regulations",
+    "not", "non", "abolition", "prohibition",
+}
+
+
+def _title_tokens(text: Optional[str]) -> list[str]:
+    t = (text or "").casefold().replace("&", " and ")
+    t = _strip_act_citation(t)
+    t = re.sub(r"^\s*this\s+(?:act|ordinance)\s+(?:may|shall)\s+be\s+called\s+", " ", t)
+    t = re.sub(r"(['\u2019])s\b", "", t)
+    t = re.sub(r"\b(?:1[6-9]|20)\d{2}\b", " ", t)
+    for place in _TITLE_PLACES:
+        t = re.sub(r"\b" + place + r"\b", " ", t)
+    t = re.sub(r"\b(?:provincial|legislative)\s+(?=assembly\b)", " assembly ", t)
+    t = re.sub(r"\b(act|ordinance)\b", " ", t, flags=re.IGNORECASE)
+    # "Amendment)Act" -> separate words already handled by punctuation split.
+    words = re.findall(r"[a-z0-9]+", t)
+    out = []
+    for w in words:
+        if len(w) > 4 and w.endswith("ies"):
+            w = w[:-3] + "y"
+        elif len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+            w = w[:-1]
+        if w == "salarie":
+            w = "salary"
+        if w == "governmental":
+            w = "government"
+        if w in _TITLE_FILLER:
+            continue
+        if out and out[-1] == w:
+            continue
+        out.append(w)
+    return out
+
+
+def _without_margin(words: list[str], other: list[str]) -> list[str]:
+    """Drop margin-note words that occur on this side only."""
+    t = " ".join(words)
+    o = " " + " ".join(other) + " "
+    t = re.sub(r"\bshort title(?: commencement)?\b", lambda m: m.group(0) if (" " + m.group(0) + " ") in o else " ", t)
+    out = []
+    for w in t.split():
+        if w in {"commencement", "extent", "application"} and (" " + w + " ") not in o:
+            continue
+        out.append(w)
+    return out
+
+
+def _close_word(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if min(len(a), len(b)) >= 6 and a not in _DISTINCTIVE_TITLE_WORDS and b not in _DISTINCTIVE_TITLE_WORDS:
+        return _edit_distance(a, b, 1) <= 1
+    return False
+
+
+def _minor_title_variant(stored: Optional[str], source: Optional[str]) -> bool:
+    """Same title apart from margin notes, repeated words, possessives or a small
+    difference in extra descriptive words. Amendment and original laws stay distinct."""
+    if not stored or not source:
+        return False
+    a0, b0 = _title_tokens(stored), _title_tokens(source)
+    a, b = _without_margin(a0, b0), _without_margin(b0, a0)
+    if not a or not b:
+        return False
+
+    if len(a) == len(b) and all(_close_word(x, y) for x, y in zip(a, b)):
+        return True
+    if "".join(a) == "".join(b):
+        return True
+
+    # "Assembly" is already ignored by the main comparison. Drop it when only one
+    # side names the assembly: "Deputy Speaker" / "Legislative Assembly Deputy Speaker".
+    if ("assembly" in a) != ("assembly" in b):
+        aa = [w for w in a if w != "assembly"]
+        bb = [w for w in b if w != "assembly"]
+        if aa and bb and len(aa) == len(bb) and all(_close_word(x, y) for x, y in zip(aa, bb)):
+            return True
+
+    # One side inserts at most two descriptive words into an otherwise identical,
+    # specific title, preserving the order. Never ignore amendment/repeal words.
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    extra_count = len(long_) - len(short)
+    if not (1 <= extra_count <= 2) or len(short) < 4:
+        return False
+    extras: list[str] = []
+    j = 0
+    for w in long_:
+        if j < len(short) and _close_word(short[j], w):
+            j += 1
+        else:
+            extras.append(w)
+    if j != len(short):
+        return False
+    if any(w in _DISTINCTIVE_TITLE_WORDS for w in extras):
+        return False
+    return True
+
+
 def check_source_act(
     stored_name: Optional[str],
     stored_year: Optional[int],
@@ -497,7 +807,7 @@ def check_source_act(
     # A source title cut short by the margin layout ("The Balochistan Essential")
     # is a prefix of the stored title. That is an extraction limit, not a different Act.
     source_cut_short = bool(b) and len(b) >= 12 and a.startswith(b) and len(a) > len(b)
-    if not titles_match(a, b) and not source_cut_short:
+    if not titles_match(a, b) and not source_cut_short and not _minor_title_variant(stored_name, src_title):
         problems.append(f"title stored={stored_name!r} source={src_title!r}")
     if src_year is not None and stored_year is not None and int(src_year) != int(stored_year):
         problems.append(f"year stored={stored_year} source={src_year}")
@@ -574,29 +884,130 @@ _BODY_END_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SIGNATURE_RE = re.compile(r"^\W*(?:sd/?-?|-sd-|s/d|signed)\b", re.I)
+_NAME_LINE_RE = _TAIL_LINE_RES[5]
+_DESIGNATION_RE = _TAIL_LINE_RES[6]
+_FOOTER_RES = [_TAIL_LINE_RES[i] for i in (0, 1, 2, 3, 7, 8, 9, 10, 11, 12)]
+_DESIGNATION_START_RE = re.compile(
+    r"^\W*(?:(?:acting|deputy|additional|joint|under|senior|chief|assistant|special|section|law|parliamentary|legislative|government)\s+)*"
+    r"(?:secretary|secretar[yl]|secy|section\s+officer|officer|draftsman|registrar|governor|president|"
+    r"chairman|speaker|controller|printer|manager|deputy|additional|joint)\b",
+    re.I,
+)
+
+
+def _tail_text(line: str) -> str:
+    """Remove page-border OCR noise such as '| ' or 'i ' before a designation."""
+    text = line.strip().lstrip("|! ").strip()
+    text = re.sub(r"^[a-z]\s+(?=[A-Z])", "", text)
+    return text
+
+
+def _footer_line(text: str) -> bool:
+    return any(rx.search(text) for rx in _FOOTER_RES)
+
+
+def _designation_line(text: str) -> bool:
+    if len(text) > 90:
+        return False
+    if re.search(r"parliamentary\s+affairs|law\s*&\s*parliamentary|law\s+and\s+parliamentary", text, re.I):
+        return len(text.split()) <= 10 and text[:1].isupper()
+    return bool(_DESIGNATION_START_RE.search(text) and _DESIGNATION_RE.search(text))
+
+
+def _name_line(text: str) -> bool:
+    return bool(_NAME_LINE_RE.match(text))
+
 
 def _is_tail_line(line: str) -> bool:
-    text = line.strip()
+    """A line that can belong to a signature or footer block; context decides."""
+    text = _tail_text(line)
     if not text:
         return True
     if len(text) > 140:
         return False
-    # A closing body line ("Act.", "Ordinance.", "published in the official Gazette.")
-    # is not signature or footer furniture.
     if _BODY_END_RE.search(text):
         return False
-    if re.search(r"parliamentary\s+affairs|law\s*&\s*parliamentary|law\s+and\s+parliamentary", text, re.IGNORECASE):
-        return True
-    return any(rx.search(text) for rx in _TAIL_LINE_RES)
+    return bool(
+        _SIGNATURE_RE.search(text)
+        or _footer_line(text)
+        or _designation_line(text)
+        or _name_line(text)
+        or re.match(r"^[A-Z][A-Z.' \-]{2,60},$", text)
+    )
+
+
+def _signature_start(tail: list[str], previous: str) -> Optional[int]:
+    """Index where a recognised signature block starts in the candidate tail."""
+    t = [_tail_text(x) for x in tail]
+    for i, line in enumerate(t):
+        if _SIGNATURE_RE.search(line):
+            return i
+        nxt = next((x for x in t[i + 1:] if x and not re.fullmatch(r"[\d\s/.,_\-]+", x)), "")
+        is_name = _name_line(line.rstrip(",")) or bool(re.fullmatch(r"[A-Z][A-Z.' \-]{2,60},", line))
+        parenthesised = line.startswith("(") and line.rstrip(".,").endswith(")")
+        # A person's name followed by the office they signed for.
+        if is_name and nxt and _designation_line(nxt):
+            # A wrapped final sentence such as "the office of the\nPresident.\nChief Minister."
+            # is not a signature unless the name is set off as one.
+            if i > 0 or not _continuation(previous) or line.endswith(",") or parenthesised:
+                return i
+        # Name with a trailing comma, followed by a designation OCR misread or a printer footer.
+        if (
+            is_name
+            and line.endswith(",")
+            and sum(ch.isalpha() for ch in line) >= 4
+            and line.upper() == line
+            and nxt
+            and (len(nxt.split()) <= 6)
+        ):
+            return i
+        if parenthesised and nxt and _footer_line(nxt):
+            return i
+    # A designation on its own, without a name, still ends an Act when the
+    # preceding body does not run into that line.
+    for i, line in enumerate(t):
+        if not _designation_line(line):
+            continue
+        prev = t[i - 1] if i else previous
+        # "President." completing "the office of the" is the body itself.
+        if _continuation(prev):
+            if re.search(r"(?:secretary|secretar|secy|draftsman|registrar)\b", line, re.I) and not line.endswith("."):
+                return i
+            continue
+        if re.search(r"(?:secretary|secretar|secy|draftsman|registrar|speaker)\b", line, re.I) or re.search(
+            r"parliamentary\s+affairs", line, re.I
+        ):
+            return i
+        if any(_footer_line(x) or _designation_line(x) for x in t[i + 1:]):
+            return i
+    return None
+
+
+def _continuation(line: str) -> bool:
+    line = (line or "").strip()
+    if not line:
+        return False
+    return bool(_CUT_END_RE.search(line)) and not line.endswith(",")
+
+
+_COMPLETE_BEFORE_SIGNATURE_RE = re.compile(
+    r"\b(?:is|are|shall\s+stand|stands?|stand)\s+(?:hereby\s+)?"
+    r"(?:repealed|omitted|substituted|inserted|added|saved)\s*,$",
+    re.I,
+)
 
 
 def ends_mid_sentence(sections: Sequence[Any]) -> Optional[str]:
     """The tail of the last body section when it stops mid-sentence, else None.
 
     Signature blocks, government and printer lines, underscore rules, page numbers,
-    "RGN ..." stamps and vertical footer letters are stripped first. A complete
-    sentence that merely lacks a final full stop is not treated as cut off: the
-    remaining tail must end on a comma, a joining word, or an opening bracket or quote.
+    "RGN ..." stamps and vertical footer letters are stripped first. A name or a
+    designation is stripped only inside a recognised signature block, so a final
+    line that completes the last sentence ("the office of the / President.") stays.
+    A complete sentence that merely lacks a final full stop is not treated as cut
+    off: the remaining tail must end on a comma, a joining word, or an opening
+    bracket or quote.
     """
     rows = [s for s in (sections or []) if isinstance(s, dict) and not _is_schedule_label(_section_label(s))]
     if not rows:
@@ -604,15 +1015,37 @@ def ends_mid_sentence(sections: Sequence[Any]) -> Optional[str]:
     lines = []
     for s in rows:
         lines.extend(l.strip() for l in _section_body(s).splitlines() if l.strip())
-    while lines and _is_tail_line(lines[-1]):
-        lines.pop()
+    end = len(lines)
+    while end and _is_tail_line(lines[end - 1]):
+        end -= 1
+    tail = lines[end:]
+    previous = lines[end - 1] if end else ""
+    start = _signature_start(tail, previous)
+    if start is None:
+        # No signature block: remove only trailing page furniture.
+        keep = list(tail)
+        while keep:
+            text = _tail_text(keep[-1])
+            if not text or (_footer_line(text) and not _BODY_END_RE.search(text)):
+                keep.pop()
+            else:
+                break
+        lines = lines[:end] + keep
+    else:
+        lines = lines[:end] + tail[:start]
+        while lines and _footer_line(_tail_text(lines[-1])) and not _NAME_LINE_RE.match(_tail_text(lines[-1])):
+            lines.pop()
     if not lines:
         return None
-    tail = lines[-1]
-    if _TERMINAL_RE.search(tail):
+    tail_text = lines[-1]
+    if _TERMINAL_RE.search(tail_text):
         return None
-    if _CUT_END_RE.search(tail):
-        return tail[-80:]
+    if start is not None:
+        joined = " ".join(lines[-2:])
+        if _COMPLETE_BEFORE_SIGNATURE_RE.search(joined):
+            return None
+    if _CUT_END_RE.search(tail_text):
+        return tail_text[-80:]
     return None
 
 # --------------------------------------------------------------------------- decision
@@ -657,13 +1090,118 @@ def _url_words(source_url: Optional[str]) -> list[str]:
     return words
 
 
-def source_url_mismatch(name: Optional[str], source_url: Optional[str]) -> Optional[str]:
+def _numbered_url_parts(source_url: Optional[str]) -> Optional[tuple[str, list[str], str]]:
+    """Host, path segments and file name when the file is identified only by a number."""
+    if not source_url:
+        return None
+    from urllib.parse import unquote, urlsplit
+
+    parsed = urlsplit(source_url.split("|", 1)[0])
+    parts = [unquote(x) for x in parsed.path.split("/") if x]
+    if not parts:
+        return None
+    fname = parts[-1]
+    stem = re.sub(r"\.(?:pdf|html?)$", "", fname, flags=re.I)
+    if re.fullmatch(r"\d+(?:[_-]\d+)*[a-z]?|doc(?:ument)?[_-]?\d+|(?:pdf|file|download)[_-]?\d+", stem, re.I):
+        return (parsed.hostname or "").lower(), parts, fname
+    return None
+
+
+def _same_url_document_title(name: Optional[str], document_title: str) -> bool:
+    a = _title_for_compare(name, drop_trailing_year=True)
+    b = _title_for_compare(document_title, drop_trailing_year=True)
+    if titles_match(a, b) or _minor_title_variant(name, document_title):
+        return True
+    # Share content words beyond the jurisdiction: this check is only for a clearly
+    # different document, as with named file URLs.
+    common = {"punjab", "sindh", "balochistan", "khyber", "pakhtunkhwa", "pakistan",
+              "azad", "jammu", "kashmir", "west", "federal", "government", "province"}
+    wa = {w for w in re.findall(r"[a-z]{4,}", (name or "").casefold()) if w not in _URL_STOP and w not in common}
+    wb = {w for w in re.findall(r"[a-z]{4,}", document_title.casefold()) if w not in _URL_STOP and w not in common}
+    return bool(wa & wb)
+
+
+def _opening_document_title(source_text: Optional[str]) -> Optional[str]:
+    """The instrument title printed at the very beginning of a source document."""
+    if not source_text:
+        return None
+    lines = [re.sub(r"[\u200e\u200f\u200b]", "", l).strip() for l in source_text[:1200].splitlines() if l.strip()]
+    acc = ""
+    for line in lines[:5]:
+        letters = [c for c in line if c.isalpha()]
+        if not letters or sum(c.isupper() for c in letters) < 0.7 * len(letters):
+            return None
+        acc = (acc + " " + line).strip()
+        m = re.match(
+            r"(?i)^((?:the\s+)?.+?\b(?:act|ordinance|code|rules|regulations?|constitution))\s*,?\s*((?:18|19|20)\d{2})\b",
+            acc,
+        )
+        if m:
+            return acc[:m.end()]
+    return None
+
+
+def _numbered_source_url_check(
+    name: Optional[str],
+    source_url: Optional[str],
+    source_text: Optional[str] = None,
+) -> tuple[bool, Optional[str]]:
+    """(whether the numbered URL could be judged, mismatch reason)."""
+    numbered = _numbered_url_parts(source_url)
+    if not numbered:
+        return False, None
+    host, parts, fname = numbered
+    from scraper.statute_quality.numbered_source_catalog import PUNJAB_NUMBERED_PDF_TITLES
+
+    document_title = None
+    if host in {"punjablaws.gov.pk", "www.punjablaws.gov.pk"} and len(parts) >= 2 and parts[-2].lower() == "lawspdf":
+        document_title = PUNJAB_NUMBERED_PDF_TITLES.get(fname.lower())
+    if document_title:
+        source_heading = _opening_document_title(source_text)
+        # If the current document itself is supplied and names the stored Act,
+        # prefer that live document over the saved catalogue entry.
+        if source_heading and _same_url_document_title(name, source_heading) and not _same_url_document_title(document_title, source_heading):
+            document_title = source_heading
+        if not _same_url_document_title(name, document_title):
+            return True, f"source_url_mismatch: numbered file {fname} is {document_title!r}, which does not match the stored title"
+        if source_heading and not _same_url_document_title(name, source_heading):
+            return True, f"source_url_mismatch: numbered file {fname} contains {source_heading!r}, which does not match the stored title"
+        return True, None
+
+    # A numbered file stored under a directory named after an instrument.
+    for parent in reversed(parts[:-1]):
+        words = [w for w in re.split(r"[^A-Za-z]+", parent) if len(w) >= 4 and w.casefold() not in _URL_STOP]
+        if len(words) >= 3 and re.search(r"(?:^|[^A-Za-z])(?:act|ordinance|rules?|regulations?|code|constitution)(?:[^A-Za-z]|$)", parent, re.I):
+            title = normalize_statute_title(name or "")
+            if not any(w.casefold() in title for w in words):
+                return True, "source_url_mismatch: numbered file " + fname + " is under " + "-".join(words[:6]) + ", which shares no word with the stored title"
+            break
+
+    heading = _opening_document_title(source_text)
+    if heading:
+        if not _same_url_document_title(name, heading):
+            return True, f"source_url_mismatch: numbered file {fname} opens with {heading!r}, which does not match the stored title"
+        return True, None
+    return False, None
+
+
+def source_url_mismatch(name: Optional[str], source_url: Optional[str], source_text: Optional[str] = None) -> Optional[str]:
     """Hold when the source URL file name names a different instrument.
 
-    Only a file name with at least three meaningful words is judged. A numbered file
-    such as lawspdf/4.pdf carries no name, so it is not judged here.
+    A numbered file such as lawspdf/4.pdf is judged by the recorded title of that
+    Punjab Laws file, by an instrument named in its directory, or by the opening
+    title of the supplied source document.
     """
+    if _numbered_url_parts(source_url):
+        return _numbered_source_url_check(name, source_url, source_text)[1]
     words = _url_words(source_url)
+    if len(words) < 3 and source_url:
+        # Named files carrying a numeric prefix or revision: "1234_Punjab-Laws-Act.pdf"
+        # or "Punjab-Laws-Act_2.pdf".
+        fname0 = source_url.split("|", 1)[0].split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        stripped = re.sub(r"^\d+[_\-.]+|[_\-.]+\d+(?=\.pdf$|$)", "", fname0, flags=re.I)
+        if stripped != fname0 and not re.search(r"\d", re.sub(r"\.pdf$", "", stripped, flags=re.I)):
+            words = _url_words("/" + stripped)
     if len(words) < 3:
         return None
     # A file name is judged only when it names an instrument. Generic names such as
@@ -678,9 +1216,13 @@ def source_url_mismatch(name: Optional[str], source_url: Optional[str]) -> Optio
     return None
 
 
-def source_url_note(name: Optional[str], source_url: Optional[str]) -> Optional[str]:
+def source_url_note(name: Optional[str], source_url: Optional[str], source_text: Optional[str] = None) -> Optional[str]:
     if not source_url:
         return "source_url_absent: no source URL recorded"
+    if _numbered_url_parts(source_url):
+        judged, _ = _numbered_source_url_check(name, source_url, source_text)
+        if judged:
+            return None
     if len(_url_words(source_url)) < 3:
         return "source_url_not_named: file name has no instrument words; URL not judged"
     return None
@@ -717,6 +1259,9 @@ def evaluate_promotion_guards(
         d.reasons.append("section_number_duplicate: " + ",".join(d.duplicates[:20]))
     d.incomplete = incomplete_act_problems(sections, source_text)
     d.reasons.extend(d.incomplete)
+    from scraper.statute_quality.bundled_act_guard import bundled_act_problems
+
+    d.reasons.extend(bundled_act_problems(name, sections, source_text))
     d.source = check_source_act(name, year, source_text)
     if d.source.status == "mismatch":
         d.reasons.append("source_act_mismatch: " + d.source.detail)
@@ -747,10 +1292,10 @@ def evaluate_promotion_guards(
     # staging row. Structural checks on the stored sections still apply.
     if d.source is not None and d.source.status == "unverifiable":
         d.notes.append("source_title_unverifiable: " + (d.source.detail or "no short title"))
-    url_note = source_url_note(name, source_url)
+    url_note = source_url_note(name, source_url, source_text)
     if url_note:
         d.notes.append(url_note)
-    url_problem = source_url_mismatch(name, source_url)
+    url_problem = source_url_mismatch(name, source_url, source_text)
     if url_problem:
         d.reasons.append(url_problem)
     d.hold = bool(d.reasons)

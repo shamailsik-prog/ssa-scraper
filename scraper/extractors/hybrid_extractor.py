@@ -312,6 +312,16 @@ class HybridExtractor:
             raw_text = truncate_at_second_act_heading(raw_text, anchor)
             if html:
                 html = truncate_at_second_act_heading(html, anchor)
+        if isolation.status == "single" and raw_text:
+            from scraper.statute_quality.bundled_act_guard import select_bundled_act
+
+            selected, count = select_bundled_act(
+                raw_text, target_name=target_name, source_url=str(source_meta.get("url") or "")
+            )
+            if count > 1 and selected:
+                raw_text = selected
+                if html:
+                    html = selected
         inp = self._input(html=html, text=raw_text, source_meta=source_meta, content_hash=content_hash)
         return await self._run("statute", inp, deterministic, MANDATORY_STATUTE_FIELDS, lambda d, a: reconcile_statute(deterministic=d, ai=a, raw_text=raw_text, min_confidence=self.min_confidence))
 
