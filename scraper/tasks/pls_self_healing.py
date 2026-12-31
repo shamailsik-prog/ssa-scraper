@@ -116,6 +116,15 @@ async def evaluate_pls_stall(db, source: ScraperSource, *, now: Optional[datetim
     if watch.get("search_harvest_yield_reason"):
         verdict["search_harvest_yield_reason"] = watch["search_harvest_yield_reason"]
         verdict["search_harvest_yield_at"] = watch.get("search_harvest_yield_at")
+    if verdict.get("stalled"):
+        try:
+            from scraper.pls_grid_health import search_harvest_low_yield_view
+
+            low_yield = await search_harvest_low_yield_view(db, now=now)
+            verdict["low_yield_cause"] = low_yield.get("cause")
+            verdict["low_yield"] = low_yield
+        except Exception as exc:  # diagnosis must never break the alarm itself
+            logger.warning("search harvest low-yield diagnosis failed: %s", exc)
     if verdict["stalled"] and not was_stalled:
         watch["stalled_at"] = now.isoformat()
         open_alarm = (

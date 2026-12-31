@@ -448,6 +448,100 @@ def resolve_select_option_value(field_spec: Dict[str, Any], raw_value: str) -> s
     return val
 
 
+def split_citation_lookup(citation: str) -> Optional[Dict[str, str]]:
+    """Split a citation-only lookup into the dashboard Citation Search fields.
+
+    The dashboard form (/Login/Check) pre-fills Year with the current year and leaves the
+    reporter dropdown on its first option (CLC). Its script refuses to search without a
+    numeric year. A citation-only lookup used to put the whole citation ("1971 PLC 24")
+    into the Code/Page box and leave Year and reporter untouched, so the site searched
+    year=<current year>, book=CLC, code="1971 PLC 24" and answered "No more result found"
+    for every lookup, including citations the site holds (MAIN, 29-31 Dec 2026).
+
+    Returns {"year", "reporter", "page"} with reporter spelled as the dropdown expects,
+    or None when the citation cannot be split safely (the caller then leaves the query
+    as it was rather than guessing a book).
+    """
+    text = re.sub(r"\s+", " ", str(citation or "")).strip()
+    if not text:
+        return None
+    m = _PLD_CITATION_RE.match(text)
+    if m:
+        return {"year": m.group("year"), "reporter": "PLD", "page": m.group("page")}
+    m = _YEAR_FIRST_CITATION_RE.match(text)
+    if not m:
+        return None
+    reporter = _citation_reporter_to_book(m.group("reporter"))
+    if reporter is None:
+        return None
+    return {"year": m.group("year"), "reporter": reporter, "page": m.group("page")}
+
+
+_PLD_CITATION_RE = re.compile(
+    r"^PLD\s+(?P<year>(?:18|19|20)\d{2})\s+(?:[A-Za-z&().\- ]+?\s+)?(?P<page>\d+\s*[A-Z]?)$",
+    re.IGNORECASE,
+)
+_YEAR_FIRST_CITATION_RE = re.compile(
+    r"^(?P<year>(?:18|19|20)\d{2})\s+(?P<reporter>[A-Za-z][A-Za-z().\s]*?)\s+(?P<page>\d+\s*[A-Z]?)$"
+)
+# Notes editions ("1974 PLC Note 10") are deliberately absent: on 31 Dec 2026 the notes books
+# (PLC N, PCRLJN, CLCN) answered "No more result found" for 1974, 1979 and 1991, and searching the
+# parent book would return the parent judgment, which is a different case.
+_CITATION_BOOK_BY_REPORTER = {
+    "CLC": "CLC",
+    "CLD": "CLD",
+    "GBLR": "GBLR",
+    "MLD": "MLD",
+    "PCRLJ": "PCRLJ",
+    "PLC": "PLC",
+    "PLD": "PLD",
+    "PTD": "PTD",
+    "SCMR": "SCMR",
+    "YLR": "YLR",
+    "PLCN": "PLC N",
+    "YLRN": "YLRN",
+    "CLCN": "CLCN",
+    "PCRLJN": "PCRLJN",
+    "PLCCS": "PLC(CS)",
+    "PLCCST": "PLC(CS)",
+}
+
+
+def _citation_reporter_to_book(reporter: str) -> Optional[str]:
+    raw = re.sub(r"\s+", " ", str(reporter or "")).strip()
+    if not raw or re.search(r"\bnote\b", raw, re.IGNORECASE):
+        return None
+    key = re.sub(r"[^A-Za-z]", "", raw).upper()
+    return _CITATION_BOOK_BY_REPORTER.get(key)
+
+
+def apply_citation_lookup_split(
+    values: Dict[str, str],
+    fields: Dict[str, Any],
+    query_json: Dict[str, Any],
+) -> Dict[str, str]:
+    """For a citation-only lookup on a form with Year + reporter + Code/Page, fill all three."""
+    if not is_citation_only_query(query_json):
+        return values
+    if not all(role in fields for role in ("year", "reporter", "citation")):
+        return values
+    parts = split_citation_lookup(str(query_json.get("citation") or ""))
+    if not parts:
+        return values
+    out = dict(values)
+    out["year"] = parts["year"]
+    out["reporter"] = parts["reporter"]
+    out["citation"] = parts["page"]
+    # The PLD court token is not a court filter value: "PLD 1952 SC 45" with court=SC returned
+    # "No more result found" while the same search without court returned the judgment.
+    if str(out.get("court") or "").strip() and "court" not in query_json:
+        out.pop("court", None)
+    for role in ("party", "keyword"):
+        if str(out.get(role) or "").strip() == str(query_json.get("citation") or "").strip():
+            out.pop(role, None)
+    return out
+
+
 def build_harvest_form_values(
     search_map: Dict[str, Any],
     query_json: Dict[str, Any],
@@ -497,6 +591,7 @@ def build_harvest_form_values(
             values["keyword"] = str(query_json[role])
     if "page" in fields and page > 1:
         values["page"] = str(page)
+    values = apply_citation_lookup_split(values, fields, query_json)
     for role, val in list(values.items()):
         spec = fields.get(role)
         if isinstance(spec, dict) and spec.get("kind") == "select":
@@ -895,6 +990,10 @@ def fresh_cursor_keeping_annexure_state(cursor: Optional[Dict[str, Any]]) -> Dic
     stamp = (cursor or {}).get(GAP0_EXEMPT_CLAIM_AT_KEY)
     if stamp:
         kept[GAP0_EXEMPT_CLAIM_AT_KEY] = stamp
+    for key in ("citation_form_split", "reporter_false_zero_retry"):
+        # One-time reopen stamps: dropping them would re-queue the same row on every tick.
+        if (cursor or {}).get(key):
+            kept[key] = cursor[key]
     return kept
 
 

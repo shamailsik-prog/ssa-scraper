@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -934,3 +934,105 @@ def parse_iso(value: Any) -> Optional[datetime]:
     except ValueError:
         return None
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+LOW_YIELD_WINDOW_HOURS = 6.0
+LOW_YIELD_MIN_RUNS = 10
+LOW_YIELD_ZERO_SHARE = 0.8
+
+
+def classify_low_yield(
+    runs: Sequence[Dict[str, Any]],
+    *,
+    min_runs: int = LOW_YIELD_MIN_RUNS,
+    zero_share: float = LOW_YIELD_ZERO_SHARE,
+) -> Dict[str, Any]:
+    """Why search harvest produced nothing, from the ledger rows it ran recently.
+
+    Each run: {"kind": "citation"|"reporter", "zero": bool, "split": bool, "staged": int}.
+    Causes:
+      citation_lookups_unsplit   citation lookups ran without Year/reporter (the whole citation in
+                                 the Code/Page box), so their zeros are a query fault, not the site
+      zero_result_streak         one lookup kind is >= zero_share zero-result, and nothing was staged
+      reporter_years_all_known   reporter-year searches return rows but every row is already held
+      low_yield_mixed            nothing staged, no single cause dominates
+      producing                  something was staged
+    """
+    by_kind: Dict[str, Dict[str, int]] = {}
+    staged = 0
+    for run in runs:
+        kind = str(run.get("kind") or "other")
+        slot = by_kind.setdefault(kind, {"runs": 0, "zero": 0, "unsplit_zero": 0})
+        slot["runs"] += 1
+        if run.get("zero"):
+            slot["zero"] += 1
+            if kind == "citation" and not run.get("split"):
+                slot["unsplit_zero"] += 1
+        staged += int(run.get("staged") or 0)
+    total = sum(v["runs"] for v in by_kind.values())
+    out: Dict[str, Any] = {"runs": total, "staged": staged, "by_kind": by_kind}
+    if staged > 0:
+        out["cause"] = "producing"
+        return out
+    if total < min_runs:
+        out["cause"] = "too_few_runs"
+        return out
+    cit = by_kind.get("citation") or {"runs": 0, "zero": 0, "unsplit_zero": 0}
+    if cit["zero"] and cit["unsplit_zero"] >= zero_share * cit["zero"] and cit["runs"] >= min_runs:
+        out["cause"] = "citation_lookups_unsplit"
+        return out
+    zero_total = sum(v["zero"] for v in by_kind.values())
+    if zero_total >= zero_share * total:
+        worst = max(by_kind.items(), key=lambda kv: kv[1]["zero"])[0]
+        out["cause"] = f"zero_result_streak:{worst}"
+        return out
+    rep = by_kind.get("reporter")
+    if rep and rep["runs"] and rep["zero"] < rep["runs"]:
+        out["cause"] = "reporter_years_all_known"
+        return out
+    out["cause"] = "low_yield_mixed"
+    return out
+
+
+async def search_harvest_low_yield_view(
+    db: AsyncSession,
+    *,
+    now: Optional[datetime] = None,
+    window_hours: float = LOW_YIELD_WINDOW_HOURS,
+) -> Dict[str, Any]:
+    from scraper.models import PlsSearchHarvestQuery
+    from scraper.pls_search_harvest_core import is_citation_only_query
+
+    now = now or datetime.now(timezone.utc)
+    since = now - timedelta(hours=float(window_hours))
+    rows = (
+        await db.execute(
+            select(
+                PlsSearchHarvestQuery.query_json,
+                PlsSearchHarvestQuery.site_total_results,
+                PlsSearchHarvestQuery.rows_seen,
+                PlsSearchHarvestQuery.rows_new,
+                PlsSearchHarvestQuery.cursor_json,
+                PlsSearchHarvestQuery.status,
+            ).where(
+                PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+                PlsSearchHarvestQuery.last_run_at >= since,
+                PlsSearchHarvestQuery.status.notin_(("in_progress", "pending")),
+            )
+        )
+    ).all()
+    runs: List[Dict[str, Any]] = []
+    for query_json, site_total, rows_seen, rows_new, cursor, status in rows:
+        citation = is_citation_only_query(query_json)
+        runs.append(
+            {
+                "kind": "citation" if citation else "reporter",
+                "zero": site_total is not None and int(site_total) == 0 and int(rows_seen or 0) == 0,
+                "split": str((cursor or {}).get("citation_form_split") or "") == "v1",
+                # rows_new on a reporter-year row counts citation lookups it queued, not staged
+                # judgments, so it is not a yield signal. This view only runs while stalled.
+                "staged": 0,
+            }
+        )
+    view = classify_low_yield(runs)
+    view["window_hours"] = float(window_hours)
+    return view
