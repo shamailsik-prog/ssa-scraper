@@ -484,7 +484,13 @@ def _sequence_final_section_problems(sections: Sequence[Any], source_text: Optio
         text,
     )
     if not m:
-        return []
+        from scraper.statute_quality.section_sequence import _normalize_lettered_lines
+        normalized, changed_lines = _normalize_lettered_lines([text])
+        if not expected[1] or not changed_lines:
+            return []
+        m = re.search(r"[0-9]-[A-Z]{1,2}[.,][ ]*(.*)$", normalized[0].strip())
+        if not m:
+            return []
     rest = m.group(1).strip()
     if _INACTIVE.match(rest):
         return []
@@ -761,6 +767,49 @@ def _local_final_section_problems(sections: Sequence[Any], source_text: str) -> 
     return []
 
 
+def _final_lettered_label_problem(sections: Sequence[Any], source_text: str) -> list[str]:
+    """Hold when a final lettered provision is merged under another label."""
+    from scraper.statute_quality.section_sequence import source_section_headings, _canonical
+
+    headings = source_section_headings(source_text)
+    if len(headings) < 2 or headings[0]["number"] != "1":
+        return []
+    last = headings[-1]
+    label = _canonical(last["number"])
+    if "-" not in label or last.get("synthetic"):
+        return []
+    labels = {
+        _canonical(s.get("section_number"))
+        for s in sections if isinstance(s, dict)
+    }
+    if label in labels or _canonical(headings[-2]["number"]) not in labels:
+        return []
+    stored = stored_final_section(sections)
+    if stored is None:
+        return []
+    n, suffix = label.split("-", 1)
+    m = re.search(
+        re.escape(n) + r"[ ]*[-–—]?[ ]*" + re.escape(suffix)
+        + r"(?![A-Z])[ ]*[.,:]?[ ]*(.*)", last["window"]
+    )
+    rest = m.group(1).strip() if m else ""
+    words = re.findall(r"[a-z]+", rest.lower())
+    if len(words) < 6 or _INACTIVE.match(rest):
+        return []
+    if not re.search(r"(?i)\b(?:shall|may|is[ ]+hereby|are[ ]+hereby|means)\b", rest):
+        return []
+    probe = " ".join(words[:6])
+    if not any(
+        probe in " ".join(re.findall(r"[a-z]+", str(s.get("section_text") or "").lower()))
+        for s in sections if isinstance(s, dict)
+    ):
+        return []
+    return [
+        f"final_section_mismatch: last stored section {stored}; "
+        f"last section in source text {n}{suffix}"
+    ]
+
+
 def final_section_problems(sections: Sequence[Any], source_text: Optional[str]) -> list[str]:
     """Hold only for a clear operative final heading of this Act that is not stored."""
     if not source_text or not sections:
@@ -768,4 +817,13 @@ def final_section_problems(sections: Sequence[Any], source_text: Optional[str]) 
     found = _sequence_final_section_problems(sections, source_text)
     if found:
         return found
-    return _local_final_section_problems(sections, source_text)
+    from scraper.statute_quality.section_sequence import _normalize_lettered_lines
+
+    nl = chr(10)
+    normalized_text = source_text.replace(chr(12), nl).replace(chr(13), nl).replace(chr(160), " ")
+    normalized_lines, changed = _normalize_lettered_lines(normalized_text.split(nl))
+    local_source = nl.join(normalized_lines) if changed else source_text
+    found = _local_final_section_problems(sections, local_source)
+    if found:
+        return found
+    return _final_lettered_label_problem(sections, source_text)

@@ -1251,8 +1251,19 @@ def evaluate_promotion_guards(
             + ",".join(str(x) for x in d.duplicate_ids[:5])
         )
     d.gaps = section_number_gaps(sections, prior_sections)
-    if d.gaps:
-        shown = ",".join(str(g) for g in d.gaps[:20])
+    from scraper.statute_quality.section_sequence import lettered_section_gaps
+    from scraper.statute_quality.source_completeness import staged_list_is_partial
+
+    lettered_gaps = lettered_section_gaps(sections, source_text, prior_sections)
+    if source_text and staged_list_is_partial(sections, source_text):
+        # Partial payloads are judged only against their prior stored version.
+        lettered_gaps = lettered_section_gaps(sections, None, prior_sections)
+    if d.gaps or lettered_gaps:
+        def gap_order(value: Any):
+            m = re.match(r"(\d+)(?:-([A-Z]+))?", str(value))
+            return (int(m.group(1)), m.group(2) or "") if m else (9999, str(value))
+        all_gaps = sorted([*d.gaps, *lettered_gaps], key=gap_order)
+        shown = ",".join(str(g) for g in all_gaps[:20])
         d.reasons.append(f"section_number_gap: missing {shown}")
     d.duplicates = section_number_duplicates(sections)
     if d.duplicates:

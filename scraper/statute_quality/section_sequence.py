@@ -227,6 +227,87 @@ def _resumes_sequence(lines: list[str], i: int, n: int, rest: str) -> bool:
     return False
 
 
+
+_LETTERED_SOURCE_HEAD = re.compile(
+    r"^(?P<prefix>[ \t]*(?:(?:\*|\d{1,2})[ \t]*\[[ \t]*[“\"]?(?=\d)|\[(?=\d))?)"
+    r"(?P<number>[1-9]\d{0,2})"
+    r"(?:(?:[ \t]*[-–—][ \t]*|(?=O?[A-Z]))(?P<suffix>[A-Z]{1,2}))"
+    r"(?P<punct>[ \t]*(?:[.,:]|[ \t]*[)])|[ \t]*[—–:-])?"
+    r"(?P<space>[ \t]*)"
+    r"(?P<rest>.*)$"
+)
+
+
+def lettered_source_heading(line: str) -> Optional[dict[str, str]]:
+    """A lettered heading such as 5-A, 5A., 12–B: or a label on its own line."""
+    m = _LETTERED_SOURCE_HEAD.match(line.rstrip())
+    if not m:
+        return None
+    # The optional dash may consume the separator. Preserve the original label.
+    n, suffix = m.group("number"), m.group("suffix")
+    after = line.rstrip()[m.end("suffix"):]
+    punct_m = re.match(r"[ \t]*([.,:)\-–—]{1,3})", after)
+    if punct_m:
+        punct = punct_m.group(1)
+        rest = after[punct_m.end():].strip()
+        if punct in (".", ",") and after[:len(after)-len(after.lstrip())] == "" and m.group(0) and _HEAD.match(line.rstrip()):
+            return None
+    else:
+        if after and not after[0].isspace():
+            return None
+        punct = ""
+        rest = after.strip()
+    if rest and not _starts_like_section(rest):
+        return None
+    return {
+        "prefix": m.group("prefix"),
+        "number": n,
+        "suffix": suffix,
+        "punct": punct,
+        "rest": rest,
+    }
+
+
+def _normalize_lettered_lines(lines: list[str]) -> tuple[list[str], dict[int, str]]:
+    changed: dict[int, str] = {}
+    out = lines
+    for i, line in enumerate(lines):
+        if not re.search(r"\d", line):
+            continue
+        h = lettered_source_heading(line)
+        if not h:
+            continue
+        rest = h["rest"]
+        if not rest:
+            # Label printed alone; the provision starts on the next nonempty line.
+            nxt = next((lines[j].strip() for j in range(i + 1, min(len(lines), i + 3)) if lines[j].strip()), "")
+            if not _starts_like_section(nxt) or _HEAD.match(nxt):
+                continue
+            rest = nxt
+        window = rest + " " + " ".join(
+            lines[j].strip() for j in range(i + 1, min(len(lines), i + 4)) if lines[j].strip()
+        )
+        if not h["punct"]:
+            # Unpunctuated labels need operative text or a separated title.
+            if "|" in rest or re.search(r"\S[ \t]{3,}\S", rest):
+                continue
+            if not (
+                _OPERATIVE.search(window)
+                or _strong(rest, window)
+                or re.match(r"^[A-Z][^.\n]{1,100}(?:[.:]\s*[-–—]|[:—])", rest)
+            ):
+                continue
+            if re.match(
+                r"(?i)(?:to|and|of|or|substituted|inserted|added|omitted|repealed)\b", rest
+            ):
+                continue
+        if out is lines:
+            out = list(lines)
+        punct = "," if h["punct"] == "," else "."
+        out[i] = f'{h["prefix"]}{h["number"]}-{h["suffix"]}{punct} {rest}'
+        changed[i] = line.strip()
+    return out, changed
+
 def source_section_headings(
     source_text: Optional[str], _excluded: Optional[set[int]] = None
 ) -> list[dict[str, Any]]:
@@ -252,6 +333,8 @@ def source_section_headings(
             inserted = -1
     else:
         inserted = -1
+
+    lines, lettered_originals = _normalize_lettered_lines(lines)
 
     found: list[dict[str, Any]] = []
     last: Optional[int] = None
@@ -496,7 +579,7 @@ def source_section_headings(
                 "line": i if inserted < 0 or i < inserted else i - 1,
                 "synthetic": i == inserted,
                 "punct": punct,
-                "text": line,
+                "text": lettered_originals.get(i, line),
                 "window": window,
                 "comma": comma_pos,
             })
@@ -623,6 +706,53 @@ def separate_section_problems(sections: Sequence[Any], source_text: Optional[str
     if len(problems) > 30:
         shown += f", and {len(problems) - 30} more"
     return [f"source_section_not_separate: {shown}"]
+
+
+def lettered_section_gaps(
+    sections: Sequence[Any],
+    source_text: Optional[str],
+    prior_sections: Optional[Sequence[Any]] = None,
+) -> list[str]:
+    """Lettered sections absent as their own full label.
+
+    5-A and 5A are equivalent. A stored section 5, or 5-B, does not account for
+    5-A. Only lettered headings identified as this Act's own sections are used.
+    """
+    have: set[str] = set()
+    for s in sections or []:
+        value = s.get("section_number") if isinstance(s, dict) else s
+        label = _canonical(value)
+        if label:
+            have.add(label)
+
+    required: list[str] = []
+    for h in source_section_headings(source_text) if source_text else []:
+        label = _canonical(h["number"])
+        if "-" in label and label not in required:
+            m = _HEAD.match(
+                re.sub(r"^[ ]*", "", h["text"])
+            )
+            rest = h["text"]
+            # Do not hold on an inserted section that the source itself marks
+            # only as omitted or repealed.
+            if re.search(
+                r"(?i)^.*?[0-9][ ]*[-–—]?[ ]*[A-Z]{1,2}[ ]*[.,:)]?[ ]*"
+                r"[\[ ]*(?:omitted|repealed|deleted|\*+)",
+                rest,
+            ):
+                continue
+            required.append(label)
+
+    for s in prior_sections or []:
+        from scraper.statute_quality.promotion_guards import _is_distribution_section
+        if _is_distribution_section(s):
+            continue
+        value = s.get("section_number") if isinstance(s, dict) else s
+        label = _canonical(value)
+        if "-" in label and label not in required:
+            required.append(label)
+
+    return [label for label in required if label not in have]
 
 
 def excluded_comma_lines(text: str) -> set[int]:
