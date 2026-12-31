@@ -163,3 +163,12 @@ def test_real_comma_schedule_entries_remain_unchanged():
     assert 4 in excluded_comma_lines(text)
     sections = split_into_sections(text, "Example Act")
     assert "3" not in [str(s["section_number"]) for s in sections]
+
+def test_existing_split_is_preserved_when_consolidated_ocr_loses_sequence():
+    text = BASE + (
+        "9. Registration.- The first registration shall be recorded.\n"
+        "10. Listing.- The securities may be listed.\n"
+        "11, Definitions.- The following expressions shall apply.\n"
+    )
+    sections = split_into_sections(text, "Example Act")
+    assert "11" in [str(s["section_number"]) for s in sections]

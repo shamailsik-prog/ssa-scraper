@@ -227,7 +227,9 @@ def _resumes_sequence(lines: list[str], i: int, n: int, rest: str) -> bool:
     return False
 
 
-def source_section_headings(source_text: Optional[str]) -> list[dict[str, Any]]:
+def source_section_headings(
+    source_text: Optional[str], _excluded: Optional[set[int]] = None
+) -> list[dict[str, Any]]:
     """The sequential headings that belong to the Act itself."""
     if not source_text:
         return []
@@ -275,224 +277,253 @@ def source_section_headings(source_text: Optional[str]) -> list[dict[str, Any]]:
             quoted = False
 
     for i in range(start, len(lines)):
-        raw = lines[i]
-        line = raw.strip()
-        if not line:
-            continue
+        before_count = len(found)
+        before_blocked = blocked
+        before_quoted = quoted
+        ended_here = False
+        try:
+            raw = lines[i]
+            line = raw.strip()
+            if not line:
+                continue
 
-        if last is not None and _DIST.match(line):
-            break
+            if last is not None and _DIST.match(line):
+                if _excluded is not None:
+                    for tail_index in range(i, len(lines)):
+                        _excluded.add(
+                            tail_index if inserted < 0 or tail_index < inserted else tail_index - 1
+                        )
+                break
 
-        if _REPRODUCED.search(line):
-            blocked = "footnote"
-            inner = None
-            reproduced_until = last
-
-        region = _region(line)
-        if region and last is not None:
-            # Do not treat a wrapped sentence ending "... under the\nSchedule"
-            # as a new region.
-            previous = ""
-            for j in range(i - 1, max(-1, i - 3), -1):
-                if lines[j].strip():
-                    previous = lines[j].strip()
-                    break
-            wrapped = (
-                line.upper() != line
-                and bool(re.search(r"(?i)\b(?:the|this|said|in|to|of|under|a|an)$", previous))
-            )
-            if not wrapped:
-                blocked = region
+            if _REPRODUCED.search(line):
+                blocked = "footnote"
                 inner = None
-            continue
+                reproduced_until = last
 
-        if _QUOTED.match(line):
-            quoted = True
-            quote_end = "”" if line.startswith("“") else '"'
-            close_quotes(line, 1)
-            qm = re.match(r"""^[“”"'‘’][ \t]*(\d{1,3})""", line)
-            if qm and blocked == "footnote":
-                reproduced_until = max(reproduced_until or 0, int(qm.group(1)))
-            continue
-
-        m = _HEAD.match(raw.rstrip())
-        was_quoted = quoted
-        if quoted:
-            close_quotes(line)
-        if not m:
-            continue
-
-        n = int(m.group(1))
-        suffix = (m.group(2) or "").upper()
-        punct = m.group(3)
-        rest = m.group(4).strip()
-        if not rest:
-            continue
-
-        # A new Act or the body after an arrangement of sections begins at 1.
-        if n == 1 and not suffix and last is not None and last >= 1:
-            window = _window(lines, i, 4)
-            has_name = bool(re.search(r"(?i)\bthis[ \t]+\w+[ \t,]+(?:may|shall)[ \t]+be[ \t]+(?:called|cited)\b", window))
-            if has_name and not was_quoted:
-                previous_is_body = any(
-                    re.search(r"(?i)\b(?:may|shall)[ \t]+be[ \t]+(?:called|cited)\b", h["window"])
-                    for h in found[:1]
+            region = _region(line)
+            if region and last is not None:
+                # Do not treat a wrapped sentence ending "... under the\nSchedule"
+                # as a new region.
+                previous = ""
+                for j in range(i - 1, max(-1, i - 3), -1):
+                    if lines[j].strip():
+                        previous = lines[j].strip()
+                        break
+                wrapped = (
+                    line.upper() != line
+                    and bool(re.search(r"(?i)\b(?:the|this|said|in|to|of|under|a|an)$", previous))
                 )
-                if not previous_is_body and blocked in (None, "footnote"):
-                    found = []
-                    last = None
-                    last_suffix = ""
-                    blocked = None
+                if not wrapped:
+                    blocked = region
                     inner = None
-                elif previous_is_body:
-                    break
+                continue
 
-        if last is None:
-            if n != 1 or suffix:
-                # Recover extracts whose first pages are absent only when three
-                # consecutive headings establish the sequence.
-                if punct == "." and n > 1 and not suffix and _starts_like_section(rest):
-                    recovered: list[int] = [n]
-                    for later in lines[i + 1:i + 100]:
-                        h = _HEAD.match(later.rstrip())
-                        if h and h.group(3) in (".", ",") and not h.group(2):
-                            k = int(h.group(1))
-                            if k == recovered[-1] + 1:
-                                recovered.append(k)
-                                if len(recovered) == 3:
+            if _QUOTED.match(line):
+                quoted = True
+                quote_end = "”" if line.startswith("“") else '"'
+                close_quotes(line, 1)
+                qm = re.match(r"""^[“”"'‘’][ \t]*(\d{1,3})""", line)
+                if qm and blocked == "footnote":
+                    reproduced_until = max(reproduced_until or 0, int(qm.group(1)))
+                continue
+
+            m = _HEAD.match(raw.rstrip())
+            was_quoted = quoted
+            if quoted:
+                close_quotes(line)
+            if not m:
+                continue
+
+            n = int(m.group(1))
+            suffix = (m.group(2) or "").upper()
+            punct = m.group(3)
+            rest = m.group(4).strip()
+            if not rest:
+                continue
+
+            # A new Act or the body after an arrangement of sections begins at 1.
+            if n == 1 and not suffix and last is not None and last >= 1:
+                window = _window(lines, i, 4)
+                has_name = bool(re.search(r"(?i)\bthis[ \t]+\w+[ \t,]+(?:may|shall)[ \t]+be[ \t]+(?:called|cited)\b", window))
+                if has_name and not was_quoted:
+                    previous_is_body = any(
+                        re.search(r"(?i)\b(?:may|shall)[ \t]+be[ \t]+(?:called|cited)\b", h["window"])
+                        for h in found[:1]
+                    )
+                    if not previous_is_body and blocked in (None, "footnote"):
+                        found = []
+                        last = None
+                        last_suffix = ""
+                        blocked = None
+                        inner = None
+                    elif previous_is_body:
+                        break
+
+            if last is None:
+                if n != 1 or suffix:
+                    # Recover extracts whose first pages are absent only when three
+                    # consecutive headings establish the sequence.
+                    if punct == "." and n > 1 and not suffix and _starts_like_section(rest):
+                        recovered: list[int] = [n]
+                        for later in lines[i + 1:i + 100]:
+                            h = _HEAD.match(later.rstrip())
+                            if h and h.group(3) in (".", ",") and not h.group(2):
+                                k = int(h.group(1))
+                                if k == recovered[-1] + 1:
+                                    recovered.append(k)
+                                    if len(recovered) == 3:
+                                        break
+                                elif k <= recovered[-1]:
                                     break
-                            elif k <= recovered[-1]:
-                                break
-                    if len(recovered) < 3:
-                        continue
-                else:
-                    continue
-        else:
-            sequential = (n == last + 1 and not suffix) or (
-                bool(suffix) and n == last and suffix > last_suffix and (
-                    (not last_suffix and suffix == "A") or
-                    (bool(last_suffix) and len(suffix) == len(last_suffix)
-                     and ord(suffix[-1]) == ord(last_suffix[-1]) + 1)
-                )
-            )
-            if (
-                not sequential
-                and not suffix
-                and 1 < n - last <= 3
-                and blocked in (None, "footnote")
-                and not was_quoted
-                and _starts_like_section(rest)
-                and not _TABLE_ROW.search(rest)
-                and _resumes_sequence(lines, i, n, rest)
-            ):
-                sequential = True
-            if not sequential:
-                after_footnote = (
-                    blocked == "footnote"
-                    and not suffix
-                    and reproduced_until is not None
-                    and n == reproduced_until + 1
-                    and n > last + 1
-                )
-                if after_footnote and not was_quoted:
-                    pass
-                else:
-                    # A restarted numbered list inside a section is a table or
-                    # list. Its later numbers must not become Act sections.
-                    if not suffix and n <= last and n == 1:
-                        if blocked is None:
-                            blocked = "list"
-                            inner = 1
+                        if len(recovered) < 3:
                             continue
-                    if blocked is not None and not suffix:
-                        if inner is None or n == inner + 1:
-                            inner = n
-                    continue
-        if last is not None and blocked is not None and inner is not None and n == inner + 1:
-            ambiguous_inner = True
-        else:
-            ambiguous_inner = False
-
-        window = _window(lines, i, 3)
-        if not _starts_like_section(rest):
-            # Period headings are sometimes OCR'd in lowercase. Keep them only
-            # when they clearly form a section.
-            if punct == "," or not rest or not rest[0].isalpha() or not _OPERATIVE.search(window):
-                continue
-
-        if _footnote_line(rest):
-            continue
-        if _ADDRESSEE.search(rest) and not _DELIMITER.search(window[:160]):
-            continue
-        if punct == "," and not _comma_is_section(raw, rest, window):
-            continue
-        if punct == "." and _TABLE_ROW.search(rest) and not _OWN.match(rest):
-            # Keep ordinary legal provisions that mention money.
-            if "|" in rest or not _strong(rest, window) and not (
-                _DELIMITER.search(window[:160]) and _OPERATIVE.search(window)
-            ):
-                continue
-
-        strong = _strong(rest, window)
-        if was_quoted:
-            # OCR sometimes leaves a quoted amendment unclosed. Only a heading
-            # written as the amending Act's own clause can leave that block.
-            if not (_OWN.match(rest) and n == (last or 0) + 1):
-                continue
-
-        if blocked is not None and last is not None:
-            schedule_block = blocked in {
-                "schedule", "schedules", "annexure", "annexures", "annex",
-                "appendix", "appendices", "form", "notification",
-            }
-            resume = strong
-            if schedule_block and ambiguous_inner:
-                # Schedule clauses often look exactly like sections, including
-                # titles, subsections and a final repeal. Only an amendment
-                # clause of the outer Act resumes after an inserted schedule.
-                resume = bool(re.match(
-                    r"(?i)^(?:amendments?|substitutions?|insertions?|additions?|omissions?|deletions?)\b",
-                    rest,
-                ) and re.search(r"(?i)\b(?:said|principal)[ \t]+(?:act|ordinance|code|regulation)\b|\b(?:act|ordinance)[ \t]+[IVXL0-9]+", window))
-            if not resume and not ambiguous_inner and blocked == "list":
-                resume = bool(_DELIMITER.search(window[:200]) and _OPERATIVE.search(window))
-            if not resume and blocked == "footnote" and reproduced_until is not None:
-                resume = n == reproduced_until + 1
-            if not resume and blocked == "footnote" and not was_quoted and n == last + 1:
-                resume = bool(
-                    re.search(r"[.:][ \t]*[-–—]|\.[ \t]*\(1\)", window[:200])
-                    or (_OWN.match(rest))
+                    else:
+                        continue
+            else:
+                sequential = (n == last + 1 and not suffix) or (
+                    bool(suffix) and n == last and suffix > last_suffix and (
+                        (not last_suffix and suffix == "A") or
+                        (bool(last_suffix) and len(suffix) == len(last_suffix)
+                         and ord(suffix[-1]) == ord(last_suffix[-1]) + 1)
+                    )
                 )
-            if not resume and not ambiguous_inner and inner is not None and blocked != "footnote":
-                # The inner numbering has diverged; a clearly titled section can resume.
-                resume = bool(
-                    re.search(r"[.:][ \t]*[-–—]", window[:200])
-                    and _OPERATIVE.search(window)
+                if (
+                    not sequential
+                    and not suffix
+                    and 1 < n - last <= 3
+                    and blocked in (None, "footnote")
+                    and not was_quoted
+                    and _starts_like_section(rest)
                     and not _TABLE_ROW.search(rest)
-                )
-            if not resume:
-                if not suffix:
-                    inner = n if (inner is None or n == inner + 1) else inner
-                continue
+                    and _resumes_sequence(lines, i, n, rest)
+                ):
+                    sequential = True
+                if not sequential:
+                    after_footnote = (
+                        blocked == "footnote"
+                        and not suffix
+                        and reproduced_until is not None
+                        and n == reproduced_until + 1
+                        and n > last + 1
+                    )
+                    if after_footnote and not was_quoted:
+                        pass
+                    else:
+                        # A restarted numbered list inside a section is a table or
+                        # list. Its later numbers must not become Act sections.
+                        if not suffix and n <= last and n == 1:
+                            if blocked is None:
+                                blocked = "list"
+                                inner = 1
+                                continue
+                        if blocked is not None and not suffix:
+                            if inner is None or n == inner + 1:
+                                inner = n
+                        continue
+            if last is not None and blocked is not None and inner is not None and n == inner + 1:
+                ambiguous_inner = True
+            else:
+                ambiguous_inner = False
 
-        comma_pos = -1
-        if punct == ",":
-            prefix_end = raw.find(",")
-            comma_pos = prefix_end
-        found.append({
-            "number": str(n) + (f"-{suffix}" if suffix else ""),
-            "line": i if inserted < 0 or i < inserted else i - 1,
-            "synthetic": i == inserted,
-            "punct": punct,
-            "text": line,
-            "window": window,
-            "comma": comma_pos,
-        })
-        last = n
-        last_suffix = suffix
-        blocked = None
-        inner = None
-        quoted = False
+            window = _window(lines, i, 3)
+            if not _starts_like_section(rest):
+                # Period headings are sometimes OCR'd in lowercase. Keep them only
+                # when they clearly form a section.
+                if punct == "," or not rest or not rest[0].isalpha() or not _OPERATIVE.search(window):
+                    continue
+
+            if _footnote_line(rest):
+                continue
+            if _ADDRESSEE.search(rest) and not _DELIMITER.search(window[:160]):
+                continue
+            if punct == "," and not _comma_is_section(raw, rest, window):
+                continue
+            if punct == "." and _TABLE_ROW.search(rest) and not _OWN.match(rest):
+                # Keep ordinary legal provisions that mention money.
+                if "|" in rest or not _strong(rest, window) and not (
+                    _DELIMITER.search(window[:160]) and _OPERATIVE.search(window)
+                ):
+                    continue
+
+            strong = _strong(rest, window)
+            if was_quoted:
+                # OCR sometimes leaves a quoted amendment unclosed. Only a heading
+                # written as the amending Act's own clause can leave that block.
+                if not (_OWN.match(rest) and n == (last or 0) + 1):
+                    continue
+
+            if blocked is not None and last is not None:
+                schedule_block = blocked in {
+                    "schedule", "schedules", "annexure", "annexures", "annex",
+                    "appendix", "appendices", "form", "notification",
+                }
+                resume = strong
+                if schedule_block and ambiguous_inner:
+                    # Schedule clauses often look exactly like sections, including
+                    # titles, subsections and a final repeal. Only an amendment
+                    # clause of the outer Act resumes after an inserted schedule.
+                    resume = bool(re.match(
+                        r"(?i)^(?:amendments?|substitutions?|insertions?|additions?|omissions?|deletions?)\b",
+                        rest,
+                    ) and re.search(r"(?i)\b(?:said|principal)[ \t]+(?:act|ordinance|code|regulation)\b|\b(?:act|ordinance)[ \t]+[IVXL0-9]+", window))
+                if not resume and not ambiguous_inner and blocked == "list":
+                    resume = bool(_DELIMITER.search(window[:200]) and _OPERATIVE.search(window))
+                if not resume and blocked == "footnote" and reproduced_until is not None:
+                    resume = n == reproduced_until + 1
+                if not resume and blocked == "footnote" and not was_quoted and n == last + 1:
+                    resume = bool(
+                        re.search(r"[.:][ \t]*[-–—]|\.[ \t]*\(1\)", window[:200])
+                        or (_OWN.match(rest))
+                    )
+                if not resume and not ambiguous_inner and inner is not None and blocked != "footnote":
+                    # The inner numbering has diverged; a clearly titled section can resume.
+                    resume = bool(
+                        re.search(r"[.:][ \t]*[-–—]", window[:200])
+                        and _OPERATIVE.search(window)
+                        and not _TABLE_ROW.search(rest)
+                    )
+                if not resume:
+                    if not suffix:
+                        inner = n if (inner is None or n == inner + 1) else inner
+                    continue
+
+            comma_pos = -1
+            if punct == ",":
+                prefix_end = raw.find(",")
+                comma_pos = prefix_end
+            found.append({
+                "number": str(n) + (f"-{suffix}" if suffix else ""),
+                "line": i if inserted < 0 or i < inserted else i - 1,
+                "synthetic": i == inserted,
+                "punct": punct,
+                "text": line,
+                "window": window,
+                "comma": comma_pos,
+            })
+            last = n
+            last_suffix = suffix
+            blocked = None
+            inner = None
+            quoted = False
+        finally:
+            if _excluded is not None:
+                current = lines[i].strip()
+                original_index = i if inserted < 0 or i < inserted else i - 1
+                is_comma = bool(re.match(
+                    r"""^[“”"'‘’]?[ \t]*[1-9]\d{0,2}(?:[-–][A-Z]{1,2})?[ \t]*,""", current
+                ))
+                if is_comma and len(found) == before_count and i != inserted:
+                    cm = re.match(r"""^[“”"'‘’]?[ \t]*[1-9]\d{0,2}(?:[-–][A-Z]{1,2})?[ \t]*,[ \t]*(.*)$""", current)
+                    rest_text = cm.group(1) if cm else ""
+                    if (
+                        before_blocked
+                        or before_quoted
+                        or _QUOTED.match(current)
+                        or _footnote_line(rest_text)
+                        or _ADDRESSEE.search(rest_text)
+                        or "|" in rest_text
+                    ):
+                        _excluded.add(original_index)
 
     return found
 
@@ -595,67 +626,62 @@ def separate_section_problems(sections: Sequence[Any], source_text: Optional[str
 
 
 def excluded_comma_lines(text: str) -> set[int]:
-    """Comma entries inside schedules, tables, quotes, footnotes or distribution lists.
+    """Comma entries in schedules, tables, quotes, footnotes or distribution lists.
 
-    Used to stop the splitter's older comma repairs from promoting such entries.
-    Ordinary lines whose sequence could not be established retain their previous
+    Uses the same document scan as the new splitter and the promotion guard.
+    Lines whose sequence could not be established retain the older splitter's
     treatment.
     """
-    if not text:
-        return set()
-    normal = text.replace("\f", "\n").replace("\r", "\n").replace("\xa0", " ")
-    lines = normal.split("\n")
-    accepted = {h["line"] for h in source_section_headings(text) if not h["synthetic"]}
-    start = _body_start(lines)
     excluded: set[int] = set()
-    region = None
-    quoted = False
+    if not text:
+        return excluded
+    headings = source_section_headings(text, excluded)
+    lines = text.replace("\f", "\n").replace("\r", "\n").replace("\xa0", " ").split("\n")
+    start = _body_start(lines)
+    for i in range(start):
+        m = _HEAD.match(lines[i].rstrip())
+        if m and m.group(3) == "," and _ADDRESSEE.search(m.group(4).strip()):
+            excluded.add(i)
+    # Preserve the older splitter's treatment when a clearly titled heading
+    # continues the two immediately preceding headings and no schedule, table,
+    # footnote or distribution block explains it. A long consolidated Act can
+    # lose the new reader's sequence without entering such a block.
+    explicit = None
     ended = False
-    for i, raw in enumerate(lines):
-        line = raw.strip()
-        if not line:
-            continue
-        if i < start:
-            if _HEAD.match(raw.rstrip()) or _QUOTED.match(line):
-                excluded.add(i)
-            continue
-        if _DIST.match(line):
-            ended = True
+    previous: list[int] = []
+    for i in range(start, len(lines)):
+        line = lines[i].strip()
         kind = _region(line)
         if kind:
-            region = kind
+            explicit = kind
         if _REPRODUCED.search(line):
-            region = "footnote"
+            explicit = "footnote"
+        if _DIST.match(line):
+            ended = True
         if _QUOTED.match(line):
-            excluded.add(i)
-            quoted = not bool(re.search(r"[”\"][\])]?[.;,:\-–—]*[ \t]*$", line[1:]))
+            previous = []
             continue
-        h = _HEAD.match(raw.rstrip())
-        if h and quoted and _OWN.match(h.group(4).strip()) and not _footnote_line(h.group(4).strip()):
-            # An unbalanced quotation mark earlier in OCR text must not hide
-            # the amending Act's next unquoted clause.
-            quoted = False
-        if h and h.group(3) == ",":
-            rest = h.group(4).strip()
-            own_amendment = bool(_OWN.match(rest)) and not _footnote_line(rest)
-            if i not in accepted and (
-                ended or region or quoted or _footnote_line(rest)
-                or _ADDRESSEE.search(rest) or "|" in rest
-                or (not own_amendment and re.search(r"\S[ \t]{3,}\S", rest))
-                or (not own_amendment and re.search(r"(?i)\bRs\.?[ \t]*\d|\bBS[ \t]*-", rest))
-            ):
-                excluded.add(i)
-        if h and (
-            i in accepted
-            or (
-                region == "footnote"
-                and not quoted
-                and re.search(r"[.:][ \t]*[-–—]|\.[ \t]+", h.group(4)[:120])
-                and not _footnote_line(h.group(4))
-            )
+        h = _HEAD.match(lines[i].rstrip())
+        if not h or h.group(2):
+            continue
+        n = int(h.group(1))
+        rest = h.group(4).strip()
+        if (
+            i in excluded
+            and h.group(3) == ","
+            and not explicit
+            and not ended
+            and previous[-2:] == [n - 2, n - 1]
+            and _starts_like_section(rest)
+            and re.match(r"[^.:]{2,100}[.:][ \t]*[-–—]", rest)
+            and not _footnote_line(rest)
+            and not _ADDRESSEE.search(rest)
+            and "|" not in rest
         ):
-            region = None
-            quoted = False
-        elif quoted and re.search(r"[”\"][\])]?[.;,:\-–—]*[ \t]*$", line):
-            quoted = False
+            excluded.remove(i)
+        if explicit == "footnote" and not _footnote_line(rest) and previous and n == previous[-1] + 1 and _DELIMITER.search(rest[:120]):
+            explicit = None
+        previous.append(n)
+
+    excluded.difference_update(h["line"] for h in headings if not h["synthetic"])
     return excluded
