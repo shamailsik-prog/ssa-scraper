@@ -465,6 +465,13 @@ async def test_promotion_keeps_kp_and_federal_sources(db):
         "and the repeal extends to the whole of Pakistan.\n"
         "3. Extent.- This Act extends to the whole of Pakistan and comes into force at once.\n"
     )
+    # Each source section must be stored as its own section for promotion.
+    repeal_lines = repeal_text.splitlines()
+    repeal_sections = [
+        {"section_number": "1", "section_title": "Short title", "section_text": repeal_lines[1]},
+        {"section_number": "2", "section_title": "Repeal", "section_text": repeal_lines[2]},
+        {"section_number": "3", "section_title": "Extent", "section_text": repeal_lines[3]},
+    ]
     repeal = await _stage(
         db,
         "NationalAssembly",
@@ -474,7 +481,7 @@ async def test_promotion_keeps_kp_and_federal_sources(db):
             "statute_name": "The Example Repeal Act, 1976",
             "year_enacted": 1976,
             "statute_type": "act",
-            "sections": [_section(repeal_text)],
+            "sections": repeal_sections,
         },
     )
     assert await promote_statute_staging(db, repeal) == "promoted"
