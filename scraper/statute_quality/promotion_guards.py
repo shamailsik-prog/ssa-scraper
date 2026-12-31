@@ -398,5 +398,14 @@ def evaluate_promotion_guards(
     cut = ends_mid_sentence(sections)
     if cut:
         d.reasons.append(f"text_ends_mid_sentence: ...{cut!r}")
+    # NB-11 completeness against the source text: sections the source has but the
+    # stored text lacks, a truncated ending (already reported above when the text
+    # ends mid-sentence), sections cut at an opening bracket or quote, and odd quotes.
+    from scraper.statute_quality.source_completeness import completeness_problems
+
+    for problem in completeness_problems(sections, source_text):
+        if problem.startswith("truncated_ending:") and cut:
+            continue
+        d.reasons.append(problem)
     d.hold = bool(d.reasons)
     return d
