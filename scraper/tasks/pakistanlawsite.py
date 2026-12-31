@@ -225,8 +225,91 @@ def _aggregate_legacy_pacing(cfg: Dict[str, Any], *, hour_key: str, day_key: str
     return {"hour": hour_key, "hour_pages": hour_pages, "day": day_key, "day_pages": day_pages}
 
 
+def _shared_pls_guard(kind: str):
+    """Honor the account-wide GetCaseFile pause around every PLS pipeline request."""
+    def decorate(fn):
+        import functools
+
+        @functools.wraps(fn)
+        async def wrapper(self, *args, **kwargs):
+            from scraper import pls_case_file_guard as guard
+
+            db = getattr(self, "db", None)
+            source = getattr(self, "source", None)
+            if db is None or source is None or getattr(source, "source_name", None) != "PakistanLawSite":
+                return await fn(self, *args, **kwargs)
+            if not isinstance(db, AsyncSession):
+                # Offline pipeline construction (unit tests): honour the source's in-memory state.
+                until = guard.active_pause(getattr(source, "config_json", None) or {})
+                if until:
+                    raise CaseFilePaused(f"PLS paused until {until}: GetCaseFile backoff", until=until, kind=kind)
+                return await fn(self, *args, **kwargs)
+
+            url = str(args[0]) if kind == "detail" and args else str(kwargs.get("url") or "")
+            is_detail = kind == "detail" and bool(re.search(r"ReferenceCaseLawSearch", url, flags=re.IGNORECASE))
+
+            await guard.reset_expired_pause(db)
+            while True:
+                cfg = await guard.source_config(db)
+                until = guard.active_pause(cfg)
+                if until:
+                    raise CaseFilePaused(f"PLS paused until {until}: GetCaseFile backoff", until=until, kind=kind)
+                state = cfg.get(guard.REOPEN_THROTTLE_KEY)
+                if isinstance(state, dict) and state.get("enabled") and state.get("stopped"):
+                    raise CaseFilePaused(
+                        "PLS reopen stopped on the first throttle; review before restarting",
+                        until=None, kind=kind, rate_limited=True,
+                    )
+                if not is_detail:
+                    break
+                block = await guard.reserve_reopen_fetch(db)
+                if not block:
+                    break
+                delay = None
+                if block.get("until"):
+                    delay = (guard.iso(block["until"]) - datetime.now(timezone.utc)).total_seconds()
+                if delay is not None and not block.get("stopped") and delay <= 55 and block.get("reason") == "reopen spacing":
+                    await self.sleep(max(0.0, delay))
+                    continue
+                raise CaseFilePaused(
+                    f"PLS paused: {block.get('reason')}" + (f" until {block['until']}" if block.get("until") else ""),
+                    until=block.get("until"), kind=kind, rate_limited=True,
+                )
+
+            try:
+                result = await fn(self, *args, **kwargs)
+            except ExplicitBlock as exc:
+                msg = f"{exc}"
+                if "429" in msg or "503" in msg:
+                    until = await guard.record_throttle(db, msg[:120])
+                    if getattr(self, "defer_case_file_throttles", False):
+                        raise
+                    raise CaseFilePaused(f"PLS throttled ({msg[:120]}); paused until {until}", until=until, kind=kind) from exc
+                raise
+
+            if kind != "download":
+                reason = guard.page_throttle_reason(result)
+                if reason:
+                    until = await guard.record_throttle(db, reason, guard.page_retry_after(result))
+                    if not getattr(self, "defer_case_file_throttles", False):
+                        raise CaseFilePaused(f"PLS throttled ({reason}); paused until {until}", until=until, kind=kind)
+            return result
+        return wrapper
+    return decorate
+
+
 class PacingBudgetExceeded(RuntimeError):
     """PAGES_PER_HOUR / PAGES_PER_DAY spent; the run pauses and Beat resumes it later."""
+
+
+class CaseFilePaused(PacingBudgetExceeded):
+    """The shared account pause or reopen throttle stopped a PLS request."""
+
+    def __init__(self, message: str, *, until=None, kind: str = "", rate_limited: bool = False):
+        super().__init__(message)
+        self.until = until
+        self.kind = kind
+        self.rate_limited = rate_limited
 
 
 # Hard ceiling on consecutive citation-grid windows inside one job (the time budget normally ends
@@ -1498,6 +1581,7 @@ class PakistanLawSitePipeline:
         frontier.status = "stale"
         frontier.last_error = f"{code}: {reason}; remap required"
 
+    @_shared_pls_guard("search")
     async def fetch_results(self, search_map: Dict[str, Any], values: Dict[str, str]) -> PageResult:
         async def op(browser: Browser) -> PageResult:
             if self._is_dashboard_citation_fields(search_map):
@@ -1515,6 +1599,7 @@ class PakistanLawSitePipeline:
         await self._charge_page()
         return await self.runner.run(op, timeout=settings.PLS_GRID_OP_TIMEOUT_SECONDS)  # may open the large search page
 
+    @_shared_pls_guard("detail")
     async def fetch_detail(self, url: str) -> PageResult:
         async def op(browser: Browser) -> PageResult:
             capture_case_description_modal = bool(re.search(r"ReferenceCaseLawSearch", url or "", flags=re.IGNORECASE))
@@ -1525,6 +1610,7 @@ class PakistanLawSitePipeline:
         await self._charge_page()
         return await self.runner.run(op)
 
+    @_shared_pls_guard("search")
     async def fetch_index_surface(self, request: Dict[str, Any]) -> PageResult:
         """Open one IndexSearch page. Selectors and the path live in scraper/pls_index_search.py.
 
@@ -1547,6 +1633,7 @@ class PakistanLawSitePipeline:
         await self._charge_page()
         return await self.runner.run(op)
 
+    @_shared_pls_guard("search")
     async def _fetch_named_surface(self, request: Dict[str, Any], *, form_map, landing_path: str, surface: str) -> PageResult:
         """Open one Advance Search or Smart Search listing. Selectors live in the feature module."""
         from scraper.pls_case_enumeration import absolute_pls_url
@@ -1581,6 +1668,7 @@ class PakistanLawSitePipeline:
             request, form_map=smart_form_map, landing_path=SMART_SEARCH_PATH, surface="smart"
         )
 
+    @_shared_pls_guard("download")
     async def download(self, url: str) -> bytes:
         async def op(browser: Browser) -> bytes:
             return await browser.download(url)
@@ -1715,7 +1803,7 @@ class PakistanLawSitePipeline:
                     pdf_text = pdf_text_layer(pdf_bytes)  # typed text only: never OCR on the login worker
                     if len(pdf_text) > len(text):
                         text = pdf_text
-            except (ExplicitBlock, VerificationRequired, LoginRequired, BrowserDisconnected):
+            except (CaseFilePaused, ExplicitBlock, VerificationRequired, LoginRequired, BrowserDisconnected):
                 raise
             except Exception as exc:
                 logger.warning("PDF download failed for %s: %s", row.get("pdf_url"), exc)
@@ -1984,6 +2072,13 @@ class PakistanLawSitePipeline:
     # ---------------------------------------------------------------- main loop
     async def run(self, *, max_queries: int = 20, max_probes_per_volume: int = 60) -> Dict[str, Any]:
         self._assert_permitted()
+        from scraper.pls_case_file_guard import active_pause, reset_expired_pause, source_config
+
+        await reset_expired_pause(self.db)
+        shared = await source_config(self.db)
+        until = active_pause(shared)
+        if until:
+            return {"paused": True, "reason": f"PLS paused until {until}: GetCaseFile backoff"}
         self.harvest_mode = await get_harvest_mode(self.db)
         self.pacing_profile = login_pacing_profile(self.harvest_mode)
         self.stats["harvest_mode"] = self.harvest_mode

@@ -685,19 +685,46 @@ class SessionManager:
 
 # --------------------------------------------------------------------------- Playwright browser
 
-def classify_case_file_response(status, body) -> str:
+def classify_case_file_response(status, body, *, captured_body=None) -> str:
     """Why POST /Login/GetCaseFile did or did not return the judgment text."""
+    from scraper.pls_case_classification import (
+        THROTTLE_RE, USAGE_RE, is_judgment_body, response_parts,
+    )
+
     text = str(body or "")
     low = text.lower()
     try:
         code = int(status) if status is not None else None
     except (TypeError, ValueError):
         code = None
-    if code == 429 or '"throttled":true' in low.replace(" ", "") or "too quickly" in low:
+    if code == 429:
         return "throttled_429"
-    if code in (401, 403) or "/login/mainpage" in low or "session has expired" in low:
+    if code == 503:
+        return "throttled_503"
+
+    visible, flagged = response_parts(text)
+    message = visible.lower()
+    judgment = is_judgment_body(visible) or (
+        not text.strip() and code in (None, 200)
+        and bool(captured_body) and is_judgment_body(captured_body)
+    )
+    # A successful response containing a judgment is not a throttle because of words
+    # in that judgment (for example, an employment quota or a rate limit).
+    if judgment and code in (None, 200):
+        return "ok"
+
+    limited_context = len(visible) <= 2000
+    if not judgment and (flagged or (limited_context and code in (None, 200) and THROTTLE_RE.search(message))):
+        return "throttled_429"
+    if not judgment and (
+        code in (401, 403)
+        or (limited_context and ("/login/mainpage" in low or "session has expired" in message))
+    ):
         return "session_error"
-    if any(k in low for k in ("daily limit", "usage limit", "quota", "limit exceeded", "subscription")):
+    if not judgment and limited_context and (
+        USAGE_RE.search(message)
+        or message.strip(" .!:") in ("quota", "subscription", "quota limit", "subscription limit")
+    ):
         return "usage_limit"
     if code is not None and code >= 500:
         return f"server_error_{code}"
@@ -1359,7 +1386,9 @@ class PlaywrightBrowser:
                     metadata["case_file_status"] = None
                 retry_after = None
                 try:
-                    retry_after = (last.headers or {}).get("retry-after")
+                    from scraper.pls_case_file_guard import retry_after_header
+
+                    retry_after = retry_after_header(last.headers)
                 except Exception:
                     retry_after = None
                 if retry_after:
@@ -1368,12 +1397,22 @@ class PlaywrightBrowser:
                     body = await last.text()
                 except Exception:
                     body = ""
-                metadata["case_file_reason"] = classify_case_file_response(metadata.get("case_file_status"), body)
+                metadata["case_file_reason"] = classify_case_file_response(
+                    metadata.get("case_file_status"),
+                    body,
+                    captured_body=metadata.get("case_description_modal_text"),
+                )
             elif metadata.get("case_description_selector_found"):
                 metadata["case_file_reason"] = "no_getcasefile_response"
         status = resp.status if resp else 200
         ctype = (resp.headers.get("content-type", "") if resp else "")
         requested_url = url
+        if resp is not None and status in (429, 503):
+            from scraper.pls_case_file_guard import retry_after_header
+
+            outer_retry = retry_after_header(resp.headers)
+            if outer_retry:
+                metadata["retry_after"] = str(outer_retry)[:40]
         final_url = self._page.url
         metadata["requested_url"] = requested_url
         metadata["final_url"] = final_url
