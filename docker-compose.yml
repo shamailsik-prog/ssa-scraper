@@ -35,6 +35,12 @@ services:
     <<: *app
     # Reap orphaned browser and health-check processes; Celery as PID 1 leaves zombies.
     init: true
+    # Cap processes well above normal use (worker-scraper had 143 pids and 0 zombies on 30 Dec 2026)
+    # but far below the 9,483 host default, so a leak is stopped early. Keep init: true above.
+    pids_limit: 512
+    # Docker's default 10s is shorter than a browser close (up to 10s per object, 30s per runner
+    # close), so give Celery time to close Chromium and release its login locks before SIGKILL.
+    stop_grace_period: 120s
     depends_on:
       api:
         condition: service_healthy
@@ -52,6 +58,12 @@ services:
     <<: *app
     # Reap orphaned browser and health-check processes; Celery as PID 1 leaves zombies.
     init: true
+    # Cap processes well above normal use (worker-scraper had 143 pids and 0 zombies on 30 Dec 2026)
+    # but far below the 9,483 host default, so a leak is stopped early. Keep init: true above.
+    pids_limit: 512
+    # Docker's default 10s is shorter than a browser close (up to 10s per object, 30s per runner
+    # close), so give Celery time to close Chromium and release its login locks before SIGKILL.
+    stop_grace_period: 120s
     depends_on:
       api:
         condition: service_healthy
@@ -68,6 +80,12 @@ services:
     <<: *app
     # Reap orphaned browser and health-check processes; Celery as PID 1 leaves zombies.
     init: true
+    # Cap processes well above normal use (worker-scraper had 143 pids and 0 zombies on 30 Dec 2026)
+    # but far below the 9,483 host default, so a leak is stopped early. Keep init: true above.
+    pids_limit: 512
+    # Docker's default 10s is shorter than a browser close (up to 10s per object, 30s per runner
+    # close), so give Celery time to close Chromium and release its login locks before SIGKILL.
+    stop_grace_period: 120s
     depends_on:
       api:
         condition: service_healthy
@@ -85,6 +103,12 @@ services:
     <<: *app
     # Reap orphaned browser and health-check processes; Celery as PID 1 leaves zombies.
     init: true
+    # Cap processes well above normal use (worker-scraper had 143 pids and 0 zombies on 30 Dec 2026)
+    # but far below the 9,483 host default, so a leak is stopped early. Keep init: true above.
+    pids_limit: 512
+    # Docker's default 10s is shorter than a browser close (up to 10s per object, 30s per runner
+    # close), so give Celery time to close Chromium and release its login locks before SIGKILL.
+    stop_grace_period: 120s
     depends_on:
       api:
         condition: service_healthy
@@ -100,6 +124,12 @@ services:
     <<: *app
     # Reap orphaned browser and health-check processes; Celery as PID 1 leaves zombies.
     init: true
+    # Cap processes well above normal use (worker-scraper had 143 pids and 0 zombies on 30 Dec 2026)
+    # but far below the 9,483 host default, so a leak is stopped early. Keep init: true above.
+    pids_limit: 512
+    # Docker's default 10s is shorter than a browser close (up to 10s per object, 30s per runner
+    # close), so give Celery time to close Chromium and release its login locks before SIGKILL.
+    stop_grace_period: 120s
     depends_on:
       api:
         condition: service_healthy

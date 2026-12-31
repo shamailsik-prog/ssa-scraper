@@ -769,14 +769,22 @@ class PlaywrightBrowser:
     async def start(self) -> "PlaywrightBrowser":
         from playwright.async_api import async_playwright
 
-        self._pw = await async_playwright().start()
-        self._browser = await self._pw.chromium.launch(headless=self._headless, executable_path=settings.PLAYWRIGHT_EXECUTABLE_PATH or None)
-        self._context = await self._browser.new_context(storage_state=self._storage_state, user_agent=self._user_agent)
-        if self._enforce_policy_on_requests:
-            await self._context.route("**/*", self._route_request)
-        self._page = await self._context.new_page()
-        self._page.set_default_timeout(settings.PLAYWRIGHT_TIMEOUT_MS)
-        self._page.set_default_navigation_timeout(settings.PLAYWRIGHT_TIMEOUT_MS)
+        try:
+            self._pw = await async_playwright().start()
+            self._browser = await self._pw.chromium.launch(headless=self._headless, executable_path=settings.PLAYWRIGHT_EXECUTABLE_PATH or None)
+            self._context = await self._browser.new_context(storage_state=self._storage_state, user_agent=self._user_agent)
+            if self._enforce_policy_on_requests:
+                await self._context.route("**/*", self._route_request)
+            self._page = await self._context.new_page()
+            self._page.set_default_timeout(settings.PLAYWRIGHT_TIMEOUT_MS)
+            self._page.set_default_navigation_timeout(settings.PLAYWRIGHT_TIMEOUT_MS)
+        except BaseException:
+            # Starting failed or was cancelled partway (launch, context, page or route setup).
+            # Whatever was already created is closed here: the caller never receives this
+            # instance, so nothing else could close it and its Chromium would stay alive.
+            # close() never raises, so the original error or cancellation propagates unchanged.
+            await self.close()
+            raise
         return self
 
     async def _wrap(self, coro):
@@ -1525,22 +1533,35 @@ class PlaywrightBrowser:
         return await self._wrap(self._context.storage_state())
 
     async def close(self) -> None:
-        async def _timed_close(coro, timeout: float = 10.0) -> None:
+        """Close the page, context, browser and Playwright driver. Never raises: a failure or a
+        cancellation during teardown is logged and the next object is still closed, so teardown
+        cannot hide the error that ended the caller's work. Safe to call more than once."""
+        page, context, browser, pw = self._page, self._context, self._browser, self._pw
+        # Drop the references first so a second close (or a close racing this one) does nothing.
+        self._page = None
+        self._context = None
+        self._browser = None
+        self._pw = None
+
+        async def _timed_close(name: str, coro, timeout: float = 10.0) -> None:
             if coro is None:
                 return
             try:
                 await asyncio.wait_for(coro, timeout=timeout)
-            except Exception:
-                pass
+            except asyncio.TimeoutError:
+                logger.warning("PlaywrightBrowser slot %s: %s did not close within %.0fs", self.slot_number, name, timeout)
+            except asyncio.CancelledError:
+                # Teardown was cancelled (abandoned close, worker shutdown): keep closing the rest.
+                logger.warning("PlaywrightBrowser slot %s: %s close was cancelled; closing the rest", self.slot_number, name)
+            except Exception as exc:
+                logger.warning("PlaywrightBrowser slot %s: %s close failed: %s", self.slot_number, name, str(exc)[:300])
 
-        # A hung context must not block browser/playwright teardown (ContinuityRunner abandons after 30s).
-        await _timed_close(self._browser.close() if self._browser else None)
-        await _timed_close(self._context.close() if self._context else None)
-        await _timed_close(self._pw.stop() if self._pw else None)
-        self._browser = None
-        self._context = None
-        self._page = None
-        self._pw = None
+        # Page, then context, then browser, then the driver. A hung object must not block the
+        # rest of the teardown (ContinuityRunner abandons after 30s).
+        await _timed_close("page", page.close() if page is not None else None)
+        await _timed_close("context", context.close() if context is not None else None)
+        await _timed_close("browser", browser.close() if browser is not None else None)
+        await _timed_close("driver", pw.stop() if pw is not None else None)
 
 
 class BrowserFactory(Protocol):
@@ -1600,14 +1621,25 @@ class ContinuityRunner:
         return await self.open(slot)
 
     async def close(self) -> None:
-        if self.browser is not None:
+        browser, self.browser = self.browser, None
+        if browser is None:
+            return
+        try:
+            # a frozen browser can hang its own close too: give up on it after a short wait
+            await asyncio.wait_for(browser.close(), timeout=BROWSER_CLOSE_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            logger.warning("browser did not close within %ss; abandoning it", BROWSER_CLOSE_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            # The caller is being cancelled or stopped. Finish closing this browser (bounded by the
+            # per-object timeouts in PlaywrightBrowser.close) and do not raise, so the cancellation
+            # or error that ended the caller's work is the one that propagates.
+            logger.warning("browser close was cancelled; finishing teardown")
             try:
-                # a frozen browser can hang its own close too: give up on it after a short wait
-                await asyncio.wait_for(self.browser.close(), timeout=BROWSER_CLOSE_TIMEOUT_SECONDS)
-            except asyncio.TimeoutError:
-                logger.warning("browser did not close within %ss; abandoning it", BROWSER_CLOSE_TIMEOUT_SECONDS)
-            finally:
-                self.browser = None
+                await browser.close()
+            except BaseException as exc:  # teardown must never raise
+                logger.warning("browser close after cancellation failed: %s", str(exc)[:300])
+        except Exception as exc:
+            logger.warning("browser close failed: %s", str(exc)[:300])
 
     async def _call(self, op, browser: Browser, timeout: float):
         """The watchdog: an operation that makes no progress for `timeout` seconds is a frozen
