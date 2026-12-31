@@ -33,6 +33,10 @@ from scraper.document_validation import (
     validate_statute_reconciled_json,
 )
 from scraper.statute_quality.section_reextract import _parseable_rows, gate_section_reextract
+from scraper.statute_quality.promotion_guards import (
+    evaluate_promotion_guards,
+    find_normalized_duplicates,
+)
 from scraper.statute_quality.section_reextract_apply import (
     before_rows_for_promote,
     clear_reextract_snapshot,
@@ -49,6 +53,7 @@ from scraper.extractors.judgment_guards import (
 from scraper.extractors.login_surface_stub import is_login_surface_stub
 from scraper.fetchers import canonical_text_hash, sha256_text
 from scraper.models import (
+    DocumentQuarantine,
     Citation,
     CorpusMetadata,
     Court,
@@ -2115,6 +2120,112 @@ async def reconcile_citation_statute_residual_smoke(
     return result
 
 
+# --------------------------------------------------------------------------- NB-11 promotion guards
+async def _visible_statute_identity_rows(db: AsyncSession) -> list[tuple[Any, Optional[str], Optional[int], Optional[str]]]:
+    """(id, name, year, jurisdiction) of corpus statutes that are not hidden."""
+    hidden = exists(
+        select(DocumentQuarantine.doc_id).where(
+            DocumentQuarantine.doc_type == "statute",
+            DocumentQuarantine.doc_id == Statute.id,
+        )
+    )
+    rows = (await db.execute(select(Statute.id, Statute.name, Statute.year_enacted, Statute.jurisdiction).where(~hidden))).all()
+    return [(r[0], r[1], r[2], r[3]) for r in rows]
+
+
+async def _hold_statute_staging(db: AsyncSession, st: StatutesStaging, decision) -> str:
+    """Hold a staging row for review without quarantining or hiding anything.
+
+    Status goes back to pending so the batch promoter does not pick it up again;
+    the reason is kept on the staging row itself.
+    """
+    st.status = "pending"
+    st.quarantine_reason = decision.reason_text[:1000]
+    errors = list(st.validation_errors or []) if isinstance(st.validation_errors, list) else []
+    errors.append(
+        {
+            "hold": True,
+            "reasons": list(decision.reasons),
+            "duplicate_ids": [str(x) for x in decision.duplicate_ids],
+            "missing_sections": list(decision.gaps),
+        }
+    )
+    st.validation_errors = errors
+    # Review queue: a queue row a person can list and review. The staging status stays
+    # "pending" (the status check allows no "held" value without a migration) and the
+    # batch promoter only selects "extracted", so it is not promoted again. Nothing is
+    # quarantined or hidden: no document_quarantine row is written.
+    queued = (
+        await db.execute(
+            select(QuarantineQueue).where(
+                QuarantineQueue.statutes_staging_id == st.id,
+                QuarantineQueue.reviewed.is_(False),
+                QuarantineQueue.kind == "statute_hold",
+            )
+        )
+    ).scalars().first()
+    if queued is None:
+        db.add(
+            QuarantineQueue(
+                statutes_staging_id=st.id,
+                source_name=st.source_name,
+                source_url=st.source_url,
+                kind="statute_hold",
+                extracted_title=getattr(st, "extracted_title", None),
+                reason=decision.reason_text[:1000],
+                details={"hold": True, "reasons": list(decision.reasons), "notes": list(getattr(decision, "notes", []) or [])},
+                confidence_score=st.confidence_score,
+            )
+        )
+    await db.flush()
+    logger.info("statute promotion held for staging %s: %s", st.id, decision.reason_text)
+    return "held"
+
+
+async def rename_statute(
+    db: AsyncSession,
+    statute_id: UUID,
+    new_name: str,
+    *,
+    new_year: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Rename a stored statute unless the new normalized title + year + jurisdiction
+    already belongs to another visible statute, or the exact name is already used by any
+    row, hidden ones included (uq_statute_name). The target and candidate rows are locked
+    FOR UPDATE. On a collision the rename is not applied and no row is flagged, hidden or deleted.
+    """
+    statute = (
+        await db.execute(select(Statute).where(Statute.id == statute_id).with_for_update())
+    ).scalars().first()
+    if statute is None:
+        return {"result": "missing"}
+    new_name = (new_name or "").strip()
+    if not new_name:
+        return {"result": "rejected", "reason": "empty name"}
+    year = new_year if new_year is not None else statute.year_enacted
+    rows = await _visible_statute_identity_rows(db)
+    dups = find_normalized_duplicates(new_name, year, statute.jurisdiction, rows, exclude_id=statute.id)
+    if dups:
+        # Existing rows are not flagged; the rename itself is simply not applied.
+        return {"result": "held", "reason": "duplicate_normalized_title_year_jurisdiction", "duplicate_ids": [str(x) for x in dups]}
+    # uq_statute_name is on the exact name and includes hidden rows, which the
+    # visible duplicate check does not see.
+    exact = (
+        await db.execute(
+            select(Statute.id).where(Statute.name == new_name, Statute.id != statute.id).with_for_update()
+        )
+    ).scalars().first()
+    if exact is not None:
+        return {"result": "held", "reason": "exact_name_taken", "duplicate_ids": [str(exact)]}
+    statute.name = new_name
+    statute.canonical_name_key = _statute_canonical_name_key_for_name(new_name)
+    if new_year is not None:
+        statute.year_enacted = new_year
+    await db.flush()
+    return {"result": "renamed", "name": new_name}
+
+
+
 async def promote_statute_staging(
     db: AsyncSession,
     st: StatutesStaging,
@@ -2497,11 +2608,13 @@ async def promote_statute_staging(
             },
         )
         return "quarantined"
+    guard_prior_sections = None
     if not created_new_statute and statute is not None:
         # Re-extract onto a stored body. Live rows and the delete capture are
         # merged, so a partial delete still counts the missing sections.
         # FAIL restores those missing numbers and does not clear document_quarantine.
         live_rows, before_rows = await before_rows_for_promote(db, statute.id, prior_sections)
+        guard_prior_sections = before_rows
         decision = gate_section_reextract(before_rows, parseable_sections)
         if not decision.may_apply:
             if _parseable_rows(before_rows):
@@ -2520,6 +2633,51 @@ async def promote_statute_staging(
                 },
             )
             return "quarantined"
+    # NB-11 guards: duplicate (normalized title + year + jurisdiction), section gaps,
+    # and source-Act mismatch. A failing row is held (status pending), never quarantined.
+    guard_target = None if created_new_statute else statute
+    if guard_target is not None:
+        guard_jurisdiction = guard_target.jurisdiction
+    else:
+        _detail = data.get("detail_url")
+        guard_jurisdiction = resolve_statute_jurisdiction(
+            source_name=st.source_name,
+            source_url=st.source_url,
+            detail_url=_detail if isinstance(_detail, str) else None,
+            explicit=data.get("jurisdiction"),
+            text=st.raw_text,
+            act_no=data.get("act_no") if isinstance(data.get("act_no"), str) else None,
+        ) or "Federal"
+    guard_source_text = st.raw_text or "\n".join(
+        str(x.get("section_text") or "") for x in parseable_sections if isinstance(x, dict)
+    )
+    source_text_absent = not (st.raw_text or "").strip()
+    guard_decision = evaluate_promotion_guards(
+        name=name,
+        year=incoming_year,
+        jurisdiction=guard_jurisdiction,
+        sections=parseable_sections,
+        source_text=guard_source_text,
+        existing_rows=await _visible_statute_identity_rows(db),
+        target_id=guard_target.id if guard_target is not None else None,
+        prior_sections=guard_prior_sections,
+        source_url=st.source_url,
+    )
+    if source_text_absent:
+        # No source text was captured (for example a scan that was never OCR'd into
+        # raw_text). The source checks then only see the stored sections, so they
+        # cannot find a section the source has and the stored copy lacks. The row is
+        # not held for that alone, but the reason is recorded.
+        guard_decision.notes = [n for n in (getattr(guard_decision, "notes", []) or []) if not n.startswith("source_unreadable")]
+        guard_decision.notes.append("source_unreadable: no source text captured; source checks saw the stored sections only")
+    if guard_decision.hold:
+        # The existing visible duplicate is not written: only the incoming staging row is held.
+        return await _hold_statute_staging(db, st, guard_decision)
+    guard_notes = list(getattr(guard_decision, "notes", []) or [])
+    if guard_notes:
+        errors = list(st.validation_errors or []) if isinstance(st.validation_errors, list) else []
+        errors.append({"hold": False, "notes": guard_notes})
+        st.validation_errors = errors
     if created_new_statute:
         act_no = data.get("act_no")
         detail_url = data.get("detail_url")
@@ -2760,7 +2918,7 @@ async def promote_staging_records(limit: int = 200, *, source_name: Optional[str
     from scraper.heartbeat import beat
 
     await beat("promotion")
-    counts = {"promoted": 0, "duplicate": 0, "quarantined": 0, "statutes_promoted": 0, "statutes_duplicate": 0, "statutes_quarantined": 0}
+    counts = {"promoted": 0, "duplicate": 0, "quarantined": 0, "statutes_promoted": 0, "statutes_duplicate": 0, "statutes_quarantined": 0, "statutes_held": 0}
     more_extracted_pending = False
     async with SessionLocal() as db:
         unqueued = (

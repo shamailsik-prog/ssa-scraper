@@ -889,7 +889,7 @@ async def test_promote_staging_records_is_not_starved_by_old_quarantined_rows(db
     assert counts2["promoted"] == 0
     assert counts2["quarantined"] == 3
     counts3 = await promote_staging_records(limit=3)
-    assert counts3 == {"promoted": 0, "duplicate": 0, "quarantined": 0, "statutes_promoted": 0, "statutes_duplicate": 0, "statutes_quarantined": 0}
+    assert counts3 == {"promoted": 0, "duplicate": 0, "quarantined": 0, "statutes_promoted": 0, "statutes_duplicate": 0, "statutes_quarantined": 0, "statutes_held": 0}
     async with SessionLocal() as verify:
         queued = (await verify.execute(select(func.count()).select_from(QuarantineQueue))).scalar()
         assert queued == 6

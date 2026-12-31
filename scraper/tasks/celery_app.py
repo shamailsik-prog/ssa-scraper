@@ -31,6 +31,7 @@ app = Celery(
         "scraper.tasks.archive_mirror",
         "scraper.tasks.login_recovery",
         "scraper.tasks.spot_check",
+        "scraper.tasks.pakistancode_pdf_changes",
         "scraper.tasks.pls_self_healing",
         "scraper.tasks.pls_search_harvest",
         "scraper.tasks.pls_caseid_walk",
@@ -106,6 +107,8 @@ app.conf.update(
         # Operator request of 24 September 2026: re-fetch a few promoted records and compare.
         "spot-check-judgments": {"task": "scraper.tasks.spot_check.spot_check_judgments", "schedule": settings.SPOT_CHECK_SCHEDULE_SECONDS},
         "spot-check-statutes": {"task": "scraper.tasks.spot_check.spot_check_statutes", "schedule": settings.SPOT_CHECK_SCHEDULE_SECONDS},
+        # NB-11: daily Pakistan Code PDF change check. Detects and flags only; never applies.
+        "pakistancode-pdf-change-check": {"task": "scraper.tasks.pakistancode_pdf_changes.check_pakistancode_pdf_changes", "schedule": 86400.0},
         "reconcile-instrument-relations": {
             "task": "scraper.tasks.promotion.reconcile_instrument_relations",
             "schedule": settings.INSTRUMENT_RELATION_RECONCILE_SCHEDULE_SECONDS,
