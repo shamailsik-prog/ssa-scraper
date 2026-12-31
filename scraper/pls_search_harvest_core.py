@@ -467,7 +467,11 @@ def split_citation_lookup(citation: str) -> Optional[Dict[str, str]]:
         return None
     m = _PLD_CITATION_RE.match(text)
     if m:
-        return {"year": m.group("year"), "reporter": "PLD", "page": m.group("page")}
+        parts = {"year": m.group("year"), "reporter": "PLD", "page": m.group("page")}
+        court = (m.group("court") or "").strip()
+        if court:
+            parts["court"] = court
+        return parts
     m = _YEAR_FIRST_CITATION_RE.match(text)
     if not m:
         return None
@@ -478,7 +482,7 @@ def split_citation_lookup(citation: str) -> Optional[Dict[str, str]]:
 
 
 _PLD_CITATION_RE = re.compile(
-    r"^PLD\s+(?P<year>(?:18|19|20)\d{2})\s+(?:[A-Za-z&().\- ]+?\s+)?(?P<page>\d+\s*[A-Z]?)$",
+    r"^PLD\s+(?P<year>(?:18|19|20)\d{2})\s+(?:(?P<court>[A-Za-z&().\- ]+?)\s+)?(?P<page>\d+\s*[A-Z]?)$",
     re.IGNORECASE,
 )
 _YEAR_FIRST_CITATION_RE = re.compile(
@@ -504,6 +508,8 @@ _CITATION_BOOK_BY_REPORTER = {
     "PCRLJN": "PCRLJN",
     "PLCCS": "PLC(CS)",
     "PLCCST": "PLC(CS)",
+    "PLCCSN": "PLC(CS)N",
+    "PLCCSTN": "PLC(CS)N",
 }
 
 
@@ -514,6 +520,86 @@ def _citation_reporter_to_book(reporter: str) -> Optional[str]:
     key = re.sub(r"[^A-Za-z]", "", raw).upper()
     return _CITATION_BOOK_BY_REPORTER.get(key)
 
+
+
+def citation_lookup_split_applied(search_map: Dict[str, Any], query_json: Dict[str, Any]) -> bool:
+    """True when a citation-only lookup is searched with Year + reporter + page filled in."""
+    from scraper.search_form_roles import normalize_harvest_search_map
+
+    if not is_citation_only_query(query_json):
+        return False
+    fields = (normalize_harvest_search_map(search_map) or {}).get("fields") or {}
+    if not all(role in fields for role in ("year", "reporter", "citation")):
+        try:
+            fields = (_harvest_fill_search_map(normalize_harvest_search_map(search_map)) or {}).get("fields") or fields
+        except Exception:
+            pass
+    if not all(role in fields for role in ("year", "reporter", "citation")):
+        return False
+    return split_citation_lookup(str((query_json or {}).get("citation") or "")) is not None
+
+
+# PLS CaseName court codes (judgment table, PakistanLawSite rows): the result grid's court column is
+# not parsed reliably, but the detail link carries the code, e.g. CaseName=1973S1 (Supreme Court).
+_PLD_COURT_CASE_CODES = {
+    "SC": {"S"},
+    "SUPREMECOURT": {"S"},
+    "LAHORE": {"L"},
+    "KARACHI": {"K"},
+    "SINDH": {"K"},
+    "PESHAWAR": {"P"},
+    "BALOCHISTAN": {"Q"},
+    "QUETTA": {"Q"},
+    "ISLAMABAD": {"I"},
+    "FSC": {"FSC", "F"},
+    "FCC": {"FCC"},
+    "AJK": {"HCAJK", "HCA", "HC"},
+    "AJ&K": {"HCAJK", "HCA", "HC"},
+    "SCAJK": {"A", "SCAJK"},
+    "SC(AJK)": {"A", "SCAJK"},
+    "SC(AJ&K)": {"A", "SCAJK"},
+}
+
+
+def pld_court_case_codes(court: Optional[str]) -> Optional[Set[str]]:
+    key = re.sub(r"\s+", "", str(court or "")).upper().replace("AZAD", "")
+    if not key:
+        return None
+    return _PLD_COURT_CASE_CODES.get(key)
+
+
+def row_matches_pld_court(row: Dict[str, Any], court: Optional[str]) -> bool:
+    """Whether a result row belongs to the PLD court named in the citation."""
+    codes = pld_court_case_codes(court)
+    if not codes:
+        return False
+    # Older AJ&K links use "HC-A", which case_name_from_url does not capture, so read CaseName directly.
+    m = re.search(r"[?&]CaseName=(\d{4}[A-Za-z\-]+?\d+)(?:&|$)", str(row.get("detail_url") or row.get("pdf_url") or ""))
+    if not m:
+        return False
+    m = re.match(r"^\d{4}([A-Z][A-Z\-]*?)\d+$", m.group(1).upper())
+    if not m:
+        return False
+    got = m.group(1).replace("-", "")
+    return got in {c.replace("-", "") for c in codes}
+
+
+def filter_rows_for_citation_lookup(rows: List[Dict[str, Any]], query_json: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """For a PLD citation-only lookup that names a court, keep only rows of that court.
+
+    The court is not sent as a filter: court=SC makes PLS answer "No more result found". Without it,
+    one PLD year+page can list several courts (PLD 1973 page 1 lists 7). 29 PLD year+page pairs in the
+    MAIN lookup ledger occur under more than one court, so staging every row would stage other
+    courts' judgments for this lookup.
+    """
+    if not is_citation_only_query(query_json):
+        return rows
+    parts = split_citation_lookup(str((query_json or {}).get("citation") or ""))
+    if not parts or parts.get("reporter") != "PLD" or not parts.get("court"):
+        return rows
+    if not pld_court_case_codes(parts["court"]):
+        return rows
+    return [row for row in rows if row_matches_pld_court(row, parts["court"])]
 
 def apply_citation_lookup_split(
     values: Dict[str, str],
@@ -1130,6 +1216,10 @@ def gap_diagnostics_slice(cursor: Dict[str, Any]) -> Dict[str, Any]:
     stamp = cursor.get(GAP0_EXEMPT_CLAIM_AT_KEY)
     if stamp:
         out[GAP0_EXEMPT_CLAIM_AT_KEY] = stamp
+    for key in ("citation_form_split", "reporter_false_zero_retry"):
+        # One-shot reopen stamps must survive the row being marked done.
+        if cursor.get(key):
+            out[key] = cursor[key]
     return out
 
 

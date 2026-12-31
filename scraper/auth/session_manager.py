@@ -85,6 +85,8 @@ class PageResult:
 
 
 _MAX_PLS_CITATION_NAV_ATTEMPTS = 24
+# HTTP statuses that mean the site is refusing or throttling requests, not that a search found nothing.
+THROTTLE_HTTP_STATUSES = frozenset({429, 503})
 _PLS_PAGE_HEAVY_METADATA_KEYS = frozenset(
     {
         "case_description_modal_text",
@@ -1430,6 +1432,19 @@ class PlaywrightBrowser:
 
         archived_grid_start_row = int(kwargs.get("archived_grid_start_row", 0) or 0)
         wait_for_ajax_results = bool(kwargs.get("wait_for_ajax_results"))
+        observed_statuses: list = []
+
+        def _note_status(resp) -> None:
+            try:
+                observed_statuses.append(int(resp.status))
+            except Exception:
+                pass
+
+        if self._page is not None and hasattr(self._page, "on"):
+            try:
+                self._page.on("response", _note_status)
+            except Exception:
+                pass
         if search_map_uses_dashboard_citation_panel(search_map):
             await self.ensure_dashboard_citation_search_panel_visible()
         fields = resolve_harvest_fields(search_map)
@@ -1476,6 +1491,19 @@ class PlaywrightBrowser:
             except Exception as exc:
                 logger.warning("submit_search ajax results wait timed out slot=%s: %s", self.slot_number, exc)
         html_text, metadata = await self._capture_html(resp=None, archived_grid_start_row=archived_grid_start_row)
+        throttled = sorted({s for s in observed_statuses if s in THROTTLE_HTTP_STATUSES})
+        if self._page is not None and hasattr(self._page, "remove_listener"):
+            try:
+                self._page.remove_listener("response", _note_status)
+            except Exception:
+                pass
+        if throttled:
+            # The dashboard search is an XHR; a 429 there leaves the page itself on 200 with an
+            # empty or "No more result found" shell. Report the throttle so the harvest does not
+            # record the search as a zero.
+            metadata = dict(metadata or {})
+            metadata["search_throttled_status"] = throttled[0]
+            logger.warning("submit_search saw HTTP %s on slot %s; search treated as throttled", throttled[0], self.slot_number)
         return PageResult(url=self._page.url, html=html_text, status=200, metadata=metadata)
 
     async def live_search_form_html(self) -> str:

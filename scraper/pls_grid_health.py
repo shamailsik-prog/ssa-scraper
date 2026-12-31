@@ -1034,5 +1034,22 @@ async def search_harvest_low_yield_view(
             }
         )
     view = classify_low_yield(runs)
+    # Judgments this source promoted inside the window are the yield signal the ledger rows
+    # do not carry (rows_new on reporter rows counts queued citation lookups).
+    from sqlalchemy import func as _func
+    from scraper.models import Judgment
+
+    promoted = (
+        await db.execute(
+            select(_func.count()).select_from(Judgment).where(
+                Judgment.source_name == SOURCE_NAME,
+                Judgment.promoted_at >= since,
+            )
+        )
+    ).scalar() or 0
+    view["promoted_in_window"] = int(promoted)
+    if int(promoted) > 0:
+        view["cause"] = "producing"
+    view["staged"] = int(promoted)
     view["window_hours"] = float(window_hours)
     return view
