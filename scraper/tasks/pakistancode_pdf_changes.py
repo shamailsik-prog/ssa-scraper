@@ -16,7 +16,7 @@ from pathlib import Path
 
 from sqlalchemy import text
 
-from scraper.tasks.celery_app import celery_app
+from scraper.tasks.celery_app import app
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +42,6 @@ async def _run() -> dict:
     return {"checked": len(report["rows"]), "changed": len(report["changed"]), "applied": 0}
 
 
-@celery_app.task(name="scraper.tasks.pakistancode_pdf_changes.check_pakistancode_pdf_changes")
+@app.task(name="scraper.tasks.pakistancode_pdf_changes.check_pakistancode_pdf_changes")
 def check_pakistancode_pdf_changes() -> dict:
     return asyncio.run(_run())
