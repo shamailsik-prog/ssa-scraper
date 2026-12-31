@@ -368,7 +368,19 @@ async def test_promotion_stores_sindh_for_a_federal_labeled_pas_act(db):
             "year_enacted": 2026,
             "jurisdiction": "Federal",
             "statute_type": "act",
-            "sections": [_section(section)],
+            "sections": [
+                _section(section),
+                {
+                    "section_number": "2",
+                    "section_title": "Definitions",
+                    "section_text": "2. Definitions. In this Act the words in this section have the meanings assigned for the Province of Sindh.",
+                },
+                {
+                    "section_number": "3",
+                    "section_title": "Establishment",
+                    "section_text": "3. Establishment. There shall be established a university at Karachi in accordance with this Act and it shall come into force at once.",
+                },
+            ],
         },
     )
     assert await promote_statute_staging(db, staging) == "promoted"
