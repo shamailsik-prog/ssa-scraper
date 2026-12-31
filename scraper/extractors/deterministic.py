@@ -369,6 +369,17 @@ def extract_statute_deterministic(*, html: Optional[str], text: Optional[str], s
     if isolation.status == "isolated":
         body = isolation.text
         raw_text = isolation.text
+    followup_split = False
+    if isolation.status == "single" and raw_text:
+        # AJK gazettes print "(ACT XXVIII OF 1995)" rather than the "ACT No."
+        # headings handled above. Keep only the Act the target identifies.
+        from scraper.statute_quality.bundled_act_guard import select_bundled_act
+
+        selected, count = select_bundled_act(raw_text, target_name=target_name, source_url=source_url)
+        if count > 1 and selected:
+            body = selected
+            raw_text = selected
+            followup_split = True
     detected_name = source_meta.get("statute_name") or detect_statute_name(body, source_meta.get("url"))
     official_title = source_meta.get("act_title") or source_meta.get("detail_title")
     name = prefer_official_statute_title(detected_name, official_title)
@@ -494,6 +505,8 @@ def extract_statute_deterministic(*, html: Optional[str], text: Optional[str], s
         evidence["bundled_gazette_unresolved"] = f"{isolation.segment_count} ACT No. boundaries"
     elif isolation.status == "isolated" and isolation.act_label:
         evidence["bundled_gazette_isolated"] = isolation.act_label
+    elif followup_split:
+        evidence["bundled_gazette_isolated"] = str(target_name or source_url)[:200]
     if name:
         evidence["statute_name"] = raw_text[:160]
     if assembly_name_unknown:

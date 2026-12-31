@@ -2194,8 +2194,14 @@ async def rename_statute(
     row, hidden ones included (uq_statute_name). The target and candidate rows are locked
     FOR UPDATE. On a collision the rename is not applied and no row is flagged, hidden or deleted.
     """
+    # Serialize renames before taking row locks, including two renames to the same
+    # new title when neither row carried that title before.
+    await db.execute(sql_text("SELECT pg_advisory_xact_lock(:k)"), {"k": 442011})
     statute = (
-        await db.execute(select(Statute).where(Statute.id == statute_id).with_for_update())
+        await db.execute(
+            select(Statute).where(Statute.id == statute_id).with_for_update()
+            .execution_options(populate_existing=True)
+        )
     ).scalars().first()
     if statute is None:
         return {"result": "missing"}
@@ -2205,6 +2211,20 @@ async def rename_statute(
     year = new_year if new_year is not None else statute.year_enacted
     rows = await _visible_statute_identity_rows(db)
     dups = find_normalized_duplicates(new_name, year, statute.jurisdiction, rows, exclude_id=statute.id)
+    if dups:
+        locked = (
+            await db.execute(
+                select(Statute.id, Statute.name, Statute.year_enacted, Statute.jurisdiction)
+                .where(Statute.id.in_(dups))
+                .order_by(Statute.id)
+                .with_for_update()
+            )
+        ).all()
+        dups = find_normalized_duplicates(
+            new_name, year, statute.jurisdiction,
+            [(r[0], r[1], r[2], r[3]) for r in locked],
+            exclude_id=statute.id,
+        )
     if dups:
         # Existing rows are not flagged; the rename itself is simply not applied.
         return {"result": "held", "reason": "duplicate_normalized_title_year_jurisdiction", "duplicate_ids": [str(x) for x in dups]}
@@ -2232,7 +2252,13 @@ async def promote_statute_staging(
     *,
     force: bool = False,
     prior_sections: Optional[Sequence[Any]] = None,
+    reviewer_override: Optional[Dict[str, Any]] = None,
 ) -> str:
+    if reviewer_override is not None:
+        reviewer_name = str(reviewer_override.get("reviewer") or "").strip()
+        override_reason = str(reviewer_override.get("notes") or "").strip()
+        if not reviewer_name or not override_reason or not reviewer_override.get("queue_id"):
+            raise ValueError("reviewer override requires a review item, a reviewer and a written reason")
     data = st.reconciled_json or {}
     if st.status == "quarantined" and not force:
         await _quarantine(db, st, st.quarantine_reason or "below confidence threshold", st.kind)
@@ -2670,7 +2696,46 @@ async def promote_statute_staging(
         # not held for that alone, but the reason is recorded.
         guard_decision.notes = [n for n in (getattr(guard_decision, "notes", []) or []) if not n.startswith("source_unreadable")]
         guard_decision.notes.append("source_unreadable: no source text captured; source checks saw the stored sections only")
-    if guard_decision.hold:
+    if guard_decision.hold and reviewer_override is not None:
+        # One-time override from the admin review queue. The audit row is written in
+        # the same transaction before the statute is promoted; if it fails, nothing
+        # is promoted. Other validation and re-extraction gates still apply.
+        from scraper.models import ExtractionAudit
+
+        audit_record = {
+            "action": "statute_guard_override",
+            "queue_id": str(reviewer_override["queue_id"]),
+            "statutes_staging_id": str(st.id),
+            "reviewer": str(reviewer_override["reviewer"]).strip(),
+            "reason": str(reviewer_override["notes"]).strip(),
+            "overridden_reasons": list(guard_decision.reasons),
+            "duplicate_ids": [str(x) for x in guard_decision.duplicate_ids],
+            "statute_name": name,
+            "at": datetime.now(timezone.utc).isoformat(),
+        }
+        db.add(ExtractionAudit(
+            source_provenance_id=st.provenance_id,
+            staging_id=st.id,
+            source_name=st.source_name,
+            extractor="reviewer_override",
+            extractor_version="1",
+            schema_version=1,
+            content_hash=st.content_hash,
+            input_kind="statute",
+            ai_mode="none",
+            reconciled_json=audit_record,
+            validation_errors_json=[{"overridden": list(guard_decision.reasons)}],
+            status="reviewer_override",
+        ))
+        errors = list(st.validation_errors or []) if isinstance(st.validation_errors, list) else []
+        errors.append({"hold": False, "reviewer_override": audit_record})
+        st.validation_errors = errors
+        await db.flush()
+        logger.info(
+            "statute promotion guards overridden for staging %s by %s: %s",
+            st.id, audit_record["reviewer"], "; ".join(guard_decision.reasons),
+        )
+    elif guard_decision.hold:
         # The existing visible duplicate is not written: only the incoming staging row is held.
         return await _hold_statute_staging(db, st, guard_decision)
     guard_notes = list(getattr(guard_decision, "notes", []) or [])
@@ -3019,8 +3084,90 @@ async def promote_staging_records_exclusive(limit: int = 200, *, source_name: Op
             await conn.execute(sql_text("SELECT pg_advisory_unlock(:k)"), {"k": PROMOTION_LOCK_KEY})
 
 
-async def resolve_quarantine(db: AsyncSession, item: QuarantineQueue, *, reviewer: str, resolution: str, notes: Optional[str] = None, corrected: Optional[Dict[str, Any]] = None) -> str:
+async def _resolve_statute_hold(
+    db: AsyncSession,
+    item: QuarantineQueue,
+    *,
+    reviewer: str,
+    notes: Optional[str],
+    override_guards: bool,
+) -> str:
+    """Approve a held statute, with an audited override or by checking the guards again."""
+    locked_item = (
+        await db.execute(
+            select(QuarantineQueue).where(QuarantineQueue.id == item.id).with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalars().first()
+    if locked_item is None:
+        return "missing"
+    item = locked_item
+    if item.reviewed:
+        raise ValueError("already reviewed")
+    who = (reviewer or "").strip()
+    why = (notes or "").strip()
+    if not who:
+        raise ValueError("a reviewer is required to approve a held statute")
+    if override_guards and not why:
+        raise ValueError("a written reason is required to override statute promotion guards")
+    st = (
+        await db.execute(
+            select(StatutesStaging).where(StatutesStaging.id == item.statutes_staging_id).with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalars().first()
+    if st is None:
+        return "missing"
+    if st.status != "pending" or not (st.quarantine_reason or "").startswith("held:"):
+        raise ValueError("the statute is no longer a pending promotion hold")
+    st.status = "extracted"
+    if override_guards:
+        res = await promote_statute_staging(
+            db, st,
+            reviewer_override={"reviewer": who, "notes": why, "queue_id": str(item.id)},
+        )
+    else:
+        res = await promote_statute_staging(db, st)
+    if res == "held":
+        # The original review item stays open; discard the duplicate queue entry
+        # only by keeping the existing open item, which _hold_statute_staging reuses.
+        await db.flush()
+        return "held"
+    item.reviewed = True
+    item.reviewed_by = who
+    item.reviewed_at = datetime.now(timezone.utc)
+    item.resolution = res[:30]
+    item.resolution_notes = notes
+    details = dict(item.details or {})
+    overrides = [
+        e["reviewer_override"] for e in (st.validation_errors or [])
+        if isinstance(e, dict) and isinstance(e.get("reviewer_override"), dict)
+        and e["reviewer_override"].get("queue_id") == str(item.id)
+    ] if isinstance(st.validation_errors, list) else []
+    details["review_result"] = res
+    if overrides:
+        details["reviewer_override"] = {
+            **overrides[-1],
+            "promoted_to_id": str(st.promoted_to_id) if st.promoted_to_id else None,
+            "result": res,
+        }
+    item.details = details
+    if res == "promoted" and (st.quarantine_reason or "").startswith("held:"):
+        st.quarantine_reason = None
+    await db.flush()
+    return res
+
+
+async def resolve_quarantine(db: AsyncSession, item: QuarantineQueue, *, reviewer: str, resolution: str, notes: Optional[str] = None, corrected: Optional[Dict[str, Any]] = None, override_guards: bool = False) -> str:
     """Review-queue action: promote (with optional corrected fields) or reject."""
+    if override_guards and not (
+        item.kind == "statute_hold" and item.statutes_staging_id and resolution == "promoted"
+    ):
+        raise ValueError("override_guards applies only to promoting a statute_hold")
+    if item.kind == "statute_hold" and item.statutes_staging_id and resolution == "promoted":
+        return await _resolve_statute_hold(
+            db, item, reviewer=reviewer, notes=notes, override_guards=override_guards
+        )
     item.reviewed = True
     item.reviewed_by = reviewer
     item.reviewed_at = datetime.now(timezone.utc)

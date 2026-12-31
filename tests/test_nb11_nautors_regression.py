@@ -45,9 +45,9 @@ def test_source_completeness_detects_nautors_sections_3_and_4():
 
 def test_repaired_nautors_2011_copy_passes():
     stored, source = _load()
-    repaired = [dict(s) for s in stored["sections"]]
-    repaired.append({"section_number": "3", "section_text": "3. Amendment of Section 7, Ordinance VI of 1974."})
-    repaired.append({"section_number": "4", "section_text": "4. Addition of Section 8-A, Ordinance VI of 1974."})
+    # Actual repaired text saved after re-extracting the source scan (MAIN 43833f83).
+    repaired = json.loads((FIX / "nautors_2011_repaired.json").read_text())["sections"]
+    assert {"3", "4"} <= {s["section_number"] for s in repaired}
     assert section_number_gaps(repaired) == []
     assert missing_source_sections(repaired, source) == []
     d = evaluate_promotion_guards(
@@ -58,5 +58,4 @@ def test_repaired_nautors_2011_copy_passes():
         source_text=source,
         existing_rows=[],
     )
-    assert not any(r.startswith("section_number_gap") for r in d.reasons), d.reasons
-    assert not any(r.startswith("source_sections_missing") for r in d.reasons), d.reasons
+    assert not d.hold, d.reasons

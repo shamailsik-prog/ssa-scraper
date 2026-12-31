@@ -26,6 +26,7 @@ class Resolution(BaseModel):
     reviewer: str
     notes: Optional[str] = None
     corrected: Optional[Dict[str, Any]] = None
+    override_guards: bool = False  # release a statute_hold despite its guard findings; notes required
 
 
 @router.get("/review")
@@ -71,7 +72,17 @@ async def resolve(item_id: str, body: Resolution, db: AsyncSession = Depends(get
         item.reviewed, item.reviewed_by, item.resolution, item.resolution_notes = True, body.reviewer, "promoted", body.notes
         await db.commit()
         return {"result": "promoted"}
-    result = await resolve_quarantine(db, item, reviewer=body.reviewer, resolution=body.resolution, notes=body.notes, corrected=body.corrected)
+    if item.kind == "statute_hold" or body.override_guards:
+        try:
+            result = await resolve_quarantine(
+                db, item, reviewer=body.reviewer, resolution=body.resolution,
+                notes=body.notes, corrected=body.corrected, override_guards=body.override_guards,
+            )
+        except ValueError as exc:
+            await db.rollback()
+            raise HTTPException(409 if str(exc) == "already reviewed" else 422, detail=str(exc)) from exc
+    else:
+        result = await resolve_quarantine(db, item, reviewer=body.reviewer, resolution=body.resolution, notes=body.notes, corrected=body.corrected)
     await db.commit()
     return {"result": result}
 

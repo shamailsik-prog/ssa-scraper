@@ -58,14 +58,14 @@ def test_source_completeness_detects_missing_lettered_sections():
 
 def test_repaired_cooperative_banks_copy_passes():
     stored, source = _load()
-    repaired = []
-    for s in stored["sections"]:
-        s = dict(s)
-        if s["section_number"] == "5":
-            s["section_number"] = "5-C"
-        repaired.append(s)
-    for label in ["2", "5", "5-A", "5-B", "5-D", "11"]:
-        repaired.append({"section_number": label, "section_text": label + ". Restored from the source."})
+    # Actual repaired text saved after re-extracting the source scan (MAIN 50f3ff96).
+    repaired = json.loads((FIX / "cooperative_banks_1987_repaired.json").read_text())["sections"]
+    assert {"2", "5", "5-A", "5-B", "5-C", "5-D", "11"} <= {s["section_number"] for s in repaired}
     assert section_number_gaps(repaired) == []
     assert missing_lettered_sections(repaired, source) == []
     assert missing_source_sections(repaired, source) == []
+    d = evaluate_promotion_guards(
+        name=stored["name"], year=stored["year"], jurisdiction=stored["jurisdiction"],
+        sections=repaired, source_text=source, existing_rows=[],
+    )
+    assert not d.hold, d.reasons

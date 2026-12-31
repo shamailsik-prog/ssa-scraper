@@ -110,8 +110,8 @@ def test_source_url_naming_another_instrument_is_held():
     assert any(r.startswith("source_url_mismatch") for r in d.reasons), d.reasons
 
 
-def test_numbered_source_url_is_not_judged():
-    assert source_url_mismatch("The Punjab Tenancy Act, 1887", "https://punjablaws.gov.pk/laws/lawspdf/4.pdf") is None
+def test_unknown_numbered_source_url_without_source_text_is_not_judged():
+    assert source_url_mismatch("The Punjab Tenancy Act, 1887", "https://example.org/lawspdf/99999.pdf") is None
 
 
 # Item 9: the PDF watch compares stored text with the current PDF, report only.
