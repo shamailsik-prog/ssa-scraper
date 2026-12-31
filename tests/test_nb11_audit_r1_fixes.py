@@ -149,3 +149,35 @@ def test_pdf_watch_reports_stored_text_missing_a_pdf_section():
     res = compare_stored_text_to_pdf(stored, _pdf(PDF_TEXT))
     assert res["status"] == "differs", res
     assert "3" in [str(n) for n in res["pdf_sections_absent_from_stored_text"]]
+
+
+def test_unsplit_section_heading_inside_previous_section_is_not_a_gap():
+    from scraper.statute_quality.promotion_guards import section_number_gaps
+
+    sections = [
+        {"section_number": "1", "section_text": "1. Short title. This Act may be called the Sample Act."},
+        {
+            "section_number": "2",
+            "section_text": "2. Definitions. In this Act.\n3. Powers. The Government may make rules.",
+        },
+        {"section_number": "4", "section_text": "4. Repeal. The earlier Act is repealed."},
+    ]
+    assert section_number_gaps(sections) == []
+
+
+def test_substituted_text_of_another_law_does_not_fill_a_gap():
+    from scraper.statute_quality.promotion_guards import section_number_gaps
+
+    sections = [
+        {"section_number": "1", "section_text": "1. Short title. This Act may be called the Amendment Act."},
+        {"section_number": "2", "section_text": "2. Amendment. In the said Ordinance, after clause (b), a clause is added."},
+        {
+            "section_number": "3",
+            "section_text": (
+                "3. In the said Ordinance, for Section 4 the following shall be substituted namely:\n"
+                "4. The Board shall consist of the Governor."
+            ),
+        },
+        {"section_number": "5", "section_text": "5. In the said Ordinance Section 6 shall be omitted."},
+    ]
+    assert section_number_gaps(sections) == [4]

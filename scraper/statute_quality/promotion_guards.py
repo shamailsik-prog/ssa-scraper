@@ -312,6 +312,48 @@ def _is_distribution_section(s: Any) -> bool:
     return is_distribution_addressee_section(_section_body(s))
 
 
+
+def _headings_inside_stored_text(sections: Sequence[Any]) -> set[int]:
+    """Section headings that sit inside another numbered section because the split missed them.
+
+    A line-start heading counts only when it continues the host section's own numbering
+    (host 9 then 10, or the next heading after one already found). Schedule serials,
+    footnote numbers and substituted text of another law do not continue that sequence,
+    so they do not fill a gap.
+    """
+    found: set[int] = set()
+    for s in sections or []:
+        if _is_distribution_section(s):
+            continue
+        label = _section_label(s)
+        if _is_schedule_label(label) or _is_schedule_text(_section_body(s)):
+            continue
+        host = _section_int(label)
+        if host is None:
+            continue
+        expected = host + 1
+        lines = _section_body(s).splitlines()
+        for i, line in enumerate(lines):
+            m = re.match(r"^\s*(\d{1,3})\s*[\.\-]\s+\S", line)
+            if not m:
+                continue
+            n = int(m.group(1))
+            if n != expected:
+                continue
+            if ".." in line:
+                continue
+            if re.search(r"\b(?:rep\.|repealed|omitted|subs\.|substituted by)\b", line, re.IGNORECASE):
+                continue
+            prev = next((x.strip() for x in reversed(lines[:i]) if x.strip()), "")
+            if re.search(r"(?:substituted|inserted|added)\b.{0,30}(?:namely|follows|:)|following\s+(?:shall|new)", prev, re.IGNORECASE):
+                continue
+            if re.match(r"^\s*\d{1,3}\s*[\.\-]\s*\(", line):
+                continue
+            found.add(n)
+            expected = n + 1
+    return found
+
+
 def section_number_gaps(
     sections: Sequence[Any],
     prior_sections: Optional[Sequence[Any]] = None,
@@ -342,6 +384,8 @@ def section_number_gaps(
         return []
     lo, hi = min(nums), max(nums)
     gaps = [n for n in range(lo + 1, hi) if n not in nums]
+    if gaps:
+        gaps = [n for n in gaps if n not in _headings_inside_stored_text(sections)]
     if gaps and prior_sections:
         furniture: set[int] = set()
         real_prior: set[int] = set()
