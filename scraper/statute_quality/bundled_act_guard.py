@@ -21,11 +21,13 @@ _HEADER_RE = re.compile(
     r"\s*[)\]]?[ \t.:_-]*(?:AN\s+ACT\b[^\n]*)?$",
     re.IGNORECASE,
 )
-# Some extractions flatten lines. A parenthesised header followed by "AN ACT" is
-# still a boundary in the middle of a line.
+# Some extractions flatten lines or append the next gazette within a section.
+# A header followed by the next instrument's opening is still a boundary.
 _INLINE_HEADER_RE = re.compile(
-    r"\(\s*(ACT|ORDINANCE|ORD\.?|REGULATION)\s+(?:NO\.?\s*)?(" + _NUM + r")\s+OF\s+((?:18|19|20)\d{2})\s*\)"
-    r"\s+(?=AN\s+ACT\b|AN\s+ORDINANCE\b|A\s+BILL\b|WHEREAS\b)",
+    r"(?:\b|(?<=[(\[]))"
+    r"(ACT|ORDINANCE|ORD\.?|REGULATION)\s*,?\s*(?:NO\.?\s*)?(" + _NUM + r")\s+OF\s+((?:18|19|20)\d{2})"
+    r"(?:\s*[)\]]\s*(?=(?:AN\s+ACT|AN\s+ORDINANCE|A\s+BILL|WHEREAS|PREAMBLE)\b)"
+    r"|\s+(?=(?:AN\s+ACT|AN\s+ORDINANCE|A\s+BILL)\b))",
     re.IGNORECASE,
 )
 _OPENING_RE = re.compile(
