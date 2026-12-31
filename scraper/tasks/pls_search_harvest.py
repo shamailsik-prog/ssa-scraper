@@ -6,6 +6,7 @@ gap accounting, and resumable progress in pls_search_harvest_query.
 from __future__ import annotations
 
 import json
+import re
 import logging
 import random
 import time
@@ -25,6 +26,7 @@ from scraper.auth.session_manager import (
     SessionLockHeld,
     release_page_result,
 )
+from scraper.security import ExplicitBlock
 from scraper.config import settings
 from scraper.database import SessionLocal, run_async
 from scraper.extractors.pls_failure_page import detect_pls_case_detail_failure
@@ -43,6 +45,8 @@ from scraper.pls_browser_memory import PlsBrowserMemoryHardLimit, PlsBrowserMemo
 from scraper.pls_search_harvest_core import (
     SEARCH_HARVEST_SLOTS,
     build_harvest_form_values,
+    citation_lookup_split_applied,
+    filter_rows_for_citation_lookup,
     CASE_KEY_PREFIX,
     CASE_NAME_URL_SUBSTRING_PATTERN,
     citation_keys_for_row,
@@ -427,6 +431,205 @@ async def _structured_pending_count(
     return int((await db.execute(stmt)).scalar() or 0)
 
 
+CITATION_SPLIT_CURSOR_KEY = "citation_form_split"
+CITATION_SPLIT_VERSION = "v1"
+FALSE_ZERO_REPORTER_CURSOR_KEY = "reporter_false_zero_retry"
+# Slot 1 recorded site_total=0 for reporter-year searches from 21:18 PKT 30 Dec to 01:36 PKT 31 Dec 2026,
+# starting right after an HTTP 429 block at 21:16 PKT. The same searches return hundreds of rows
+# (CLC 1980: 494, PLD 1986: 412, SCMR 2012: 274 on 31 Dec 2026).
+FALSE_ZERO_REPORTER_WINDOW = (
+    datetime(2026, 12, 30, 16, 16, tzinfo=timezone.utc),
+    datetime(2026, 12, 30, 20, 37, tzinfo=timezone.utc),
+)
+
+
+async def reopen_citation_lookups_searched_unsplit(
+    db: AsyncSession,
+    *,
+    limit: int = 500,
+) -> int:
+    """Re-queue citation-only lookups that finished with 0 results before the form split fix.
+
+    Those lookups put the whole citation in the Code/Page box and left Year at the current
+    year, so a zero there says nothing about whether PLS holds the citation. Each row is
+    re-queued once: the cursor is stamped with the split version, and a lookup that ran
+    with the split stamps the same key itself.
+    """
+    stamped = PlsSearchHarvestQuery.cursor_json[CITATION_SPLIT_CURSOR_KEY].astext
+    rows = (
+        await db.execute(
+            select(PlsSearchHarvestQuery)
+            .where(
+                PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+                PlsSearchHarvestQuery.status.in_(("done", "done_unlinked")),
+                citation_only_sql_clause(),
+                or_(PlsSearchHarvestQuery.site_total_results == 0, PlsSearchHarvestQuery.site_total_results.is_(None)),
+                func.coalesce(PlsSearchHarvestQuery.rows_seen, 0) == 0,
+                or_(stamped.is_(None), stamped != CITATION_SPLIT_VERSION),
+            )
+            .order_by(PlsSearchHarvestQuery.last_run_at.desc().nullslast())
+            .limit(limit)
+        )
+    ).scalars().all()
+    for row in rows:
+        cursor = dict(row.cursor_json or {})
+        for key in ("harvest_retry_after", "harvest_empty_passes", "harvest_attempts", "harvest_reclaim_open"):
+            cursor.pop(key, None)
+        cursor[CITATION_SPLIT_CURSOR_KEY] = CITATION_SPLIT_VERSION
+        cursor["page"] = 1
+        cursor["row_index"] = 0
+        row.cursor_json = cursor
+        row.status = "pending"
+        row.site_total_results = None
+        row.pages_enumerated = 0
+        row.last_error = "reopened: citation lookup searched without year/reporter; retry with split form"
+    if rows:
+        await db.flush()
+    return len(rows)
+
+
+async def reopen_reporter_years_falsely_zero(
+    db: AsyncSession,
+    *,
+    limit: int = 500,
+) -> int:
+    """Re-queue reporter-year searches that slot 1 recorded as empty during the false-zero window."""
+    stamped = PlsSearchHarvestQuery.cursor_json[FALSE_ZERO_REPORTER_CURSOR_KEY].astext
+    start, end = FALSE_ZERO_REPORTER_WINDOW
+    rows = (
+        await db.execute(
+            select(PlsSearchHarvestQuery)
+            .where(
+                PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+                PlsSearchHarvestQuery.status.in_(("done", "done_unlinked")),
+                ~citation_only_sql_clause(),
+                PlsSearchHarvestQuery.site_total_results == 0,
+                func.coalesce(PlsSearchHarvestQuery.rows_seen, 0) == 0,
+                PlsSearchHarvestQuery.slot == 1,
+                PlsSearchHarvestQuery.last_run_at >= start,
+                PlsSearchHarvestQuery.last_run_at <= end,
+                or_(stamped.is_(None), stamped != "v1"),
+            )
+            .limit(limit)
+        )
+    ).scalars().all()
+    for row in rows:
+        cursor = dict(row.cursor_json or {})
+        for key in ("harvest_retry_after", "harvest_empty_passes", "harvest_attempts", "harvest_reclaim_open"):
+            cursor.pop(key, None)
+        cursor[FALSE_ZERO_REPORTER_CURSOR_KEY] = "v1"
+        cursor["page"] = 1
+        cursor["row_index"] = 0
+        row.cursor_json = cursor
+        row.status = "pending"
+        row.site_total_results = None
+        row.pages_enumerated = 0
+        row.rows_known = 0
+        row.gap_size = 0
+        row.last_error = "reopened: reporter-year recorded 0 results during the slot-1 false-zero window"
+    if rows:
+        await db.flush()
+    return len(rows)
+
+
+CITATION_GROUP_ZERO_STREAK = 5
+CITATION_GROUP_BACKOFF = timedelta(hours=12)
+CITATION_GROUP_BACKOFF_KEY = "citation_group_backoff"
+
+
+def citation_lookup_group(query_json: Any) -> Optional[str]:
+    """reporter|year of a citation-only lookup, e.g. 'PLC|1969'. None when it cannot be split."""
+    from scraper.pls_search_harvest_core import split_citation_lookup
+
+    body = dict(query_json or {})
+    parts = split_citation_lookup(str(body.get("citation") or ""))
+    if not parts:
+        return None
+    return f"{parts['reporter']}|{parts['year']}"
+
+
+async def defer_citation_groups_after_zero_streak(
+    db: AsyncSession,
+    *,
+    now: Optional[datetime] = None,
+    streak: int = CITATION_GROUP_ZERO_STREAK,
+) -> Dict[str, int]:
+    """Back off pending citation-only lookups whose reporter/year just returned N zeros in a row.
+
+    Only lookups that ran with the split form count: a zero from the old unsplit form says
+    nothing about the site. While a group is backed off its pending lookups are not claimed,
+    so the fallback pass reaches other groups and the reopened reporter-year searches instead.
+    """
+    now = now or datetime.now(timezone.utc)
+    since = now - timedelta(days=3)
+    rows = (
+        await db.execute(
+            select(PlsSearchHarvestQuery).where(
+                PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+                citation_only_sql_clause(),
+                PlsSearchHarvestQuery.status.in_(("done", "done_unlinked")),
+                PlsSearchHarvestQuery.last_run_at >= since,
+                PlsSearchHarvestQuery.cursor_json[CITATION_SPLIT_CURSOR_KEY].astext == CITATION_SPLIT_VERSION,
+            )
+        )
+    ).scalars().all()
+    by_group: Dict[str, List[PlsSearchHarvestQuery]] = {}
+    for row in rows:
+        group = citation_lookup_group(row.query_json)
+        if group:
+            by_group.setdefault(group, []).append(row)
+    backed_off: Dict[str, int] = {}
+    for group, items in by_group.items():
+        items.sort(key=lambda r: r.last_run_at or since, reverse=True)
+        recent = items[:streak]
+        if len(recent) < streak:
+            continue
+        if any(int(r.site_total_results or 0) > 0 or int(r.rows_seen or 0) > 0 for r in recent):
+            continue
+        backed_off[group] = streak
+    pending = (
+        await db.execute(
+            select(PlsSearchHarvestQuery).where(
+                PlsSearchHarvestQuery.source_name == SOURCE_NAME,
+                citation_only_sql_clause(),
+                PlsSearchHarvestQuery.status == "pending",
+            )
+        )
+    ).scalars().all()
+    deferred: Dict[str, int] = {}
+    now_iso = now.isoformat()
+    until = (now + CITATION_GROUP_BACKOFF).isoformat()
+    changed = False
+    for row in pending:
+        group = citation_lookup_group(row.query_json)
+        cursor = dict(row.cursor_json or {})
+        if group not in backed_off:
+            # The streak ended: a lookup of this reporter/year returned results. Release the
+            # deferral this function wrote so the group's pending lookups can run again.
+            if cursor.get(CITATION_GROUP_BACKOFF_KEY):
+                cursor.pop(CITATION_GROUP_BACKOFF_KEY, None)
+                cursor.pop("harvest_retry_after", None)
+                row.cursor_json = cursor
+                changed = True
+            continue
+        if cursor.get(CITATION_GROUP_BACKOFF_KEY) == group:
+            # Deferred once for this streak already. Never push it forward again, so once the
+            # 12 h have passed the lookup is claimable and the streak can change.
+            continue
+        current = str(cursor.get("harvest_retry_after") or "")
+        if current and current > now_iso:
+            # Another backoff is still running; leave it.
+            continue
+        cursor["harvest_retry_after"] = until
+        cursor[CITATION_GROUP_BACKOFF_KEY] = group
+        row.cursor_json = cursor
+        deferred[group] = deferred.get(group, 0) + 1
+        changed = True
+    if changed:
+        await db.flush()
+    return deferred
+
+
 async def ensure_search_harvest_frontier(
     db: AsyncSession,
     *,
@@ -444,6 +647,9 @@ async def ensure_search_harvest_frontier(
     looks at the current band only.
     """
     reopened = await reopen_gapped_search_harvest_queries(db, reporter_shard=reporter_shard)
+    reopened += await reopen_citation_lookups_searched_unsplit(db)
+    reopened += await reopen_reporter_years_falsely_zero(db)
+    await defer_citation_groups_after_zero_streak(db)
     seeded = await seed_search_harvest_plan(db, dry_run=False)
     inserted = int(seeded.get("inserted") or 0)
     current_pending = await _structured_pending_count(db, reporter_shard, current_band_only=True)
@@ -925,6 +1131,50 @@ def _zero_yield_backoff(empty_passes: int) -> timedelta:
     lease = search_harvest_lease()
     shift = min(max(int(empty_passes) - 1, 0), 10)
     return min(lease * (2 ** shift), timedelta(hours=24))
+
+
+SEARCH_THROTTLE_BACKOFF = timedelta(minutes=30)
+_THROTTLE_TEXT_RE = re.compile(
+    r"(?i)(?:too many requests|rate limit exceeded|http\s*429|429\s+too many|request(?:s)? (?:was |were )?throttled)"
+)
+
+
+def search_page_throttle_reason(page: Any) -> Optional[str]:
+    """Why a search/detail page is a rate-limit answer, or None.
+
+    A 429 on the dashboard CitationSearch XHR leaves the browser page on HTTP 200 with an empty
+    or "No more result found" shell, and submit_search reports status 200. Such an answer is a
+    retryable failure, never a zero-result search (MAIN slot 1, 21:18 PKT 30 Dec - 01:36 PKT 31 Dec:
+    145 reporter-year searches recorded done with site_total_results=0 after an HTTP 429).
+    """
+    if page is None:
+        return None
+    meta = getattr(page, "metadata", None) or {}
+    status = meta.get("search_throttled_status")
+    if status:
+        return f"HTTP {status}"
+    try:
+        code = int(getattr(page, "status", 200) or 200)
+    except (TypeError, ValueError):
+        code = 200
+    if code in (429, 503):
+        return f"HTTP {code}"
+    html = str(getattr(page, "html", "") or "")
+    if html and len(html) < 200_000 and _THROTTLE_TEXT_RE.search(html):
+        if "archivedpatientgrid" not in html.lower():
+            return "rate-limit page"
+    return None
+
+
+def mark_query_throttled(query_row: Any, cursor: Dict[str, Any], reason: str, *, now: Optional[datetime] = None) -> None:
+    """Leave the row open (pending) with a backoff; never done and never site_total_results=0."""
+    now = now or datetime.now(timezone.utc)
+    cursor = dict(cursor or {})
+    cursor["harvest_retry_after"] = (now + SEARCH_THROTTLE_BACKOFF).isoformat()
+    cursor["search_throttled_at"] = now.isoformat()
+    query_row.cursor_json = cursor
+    query_row.status = "pending"
+    query_row.last_error = f"paused: search throttled ({reason}); retry after backoff"[:1000]
 
 
 def _note_search_yield(
@@ -1543,11 +1793,37 @@ class SearchHarvestRunner:
         rereading = not resume_url and pages_done > 0 and pages_done >= page_idx
         if page_idx == 1 and start_row_index == 0:
             reset_lap_gap_diagnostics(cursor)
-        if resume_url:
-            page = await self.pipeline.fetch_detail(str(resume_url))
-        else:
-            values = build_harvest_form_values(search_map, query_json, cursor)
-            page = await self.pipeline.fetch_results(search_map, values)
+        throttle_reason: Optional[str] = None
+        try:
+            if resume_url:
+                page = await self.pipeline.fetch_detail(str(resume_url))
+            else:
+                values = build_harvest_form_values(search_map, query_json, cursor)
+                page = await self.pipeline.fetch_results(search_map, values)
+        except ExplicitBlock as exc:
+            if "429" not in str(exc) and "503" not in str(exc):
+                raise
+            page = None
+            throttle_reason = str(exc)[:120]
+        if throttle_reason is None:
+            throttle_reason = search_page_throttle_reason(page)
+        if throttle_reason:
+            mark_query_throttled(query_row, cursor, throttle_reason)
+            logger.warning(
+                "PLS search harvest %s: search throttled (%s); left pending with backoff, not recorded as zero",
+                query_row.query_key,
+                throttle_reason,
+            )
+            return {
+                "query_key": query_row.query_key,
+                "status": query_row.status,
+                "paused": True,
+                "throttled": True,
+                "reason": query_row.last_error,
+                "site_total_results": query_row.site_total_results,
+                "rows_seen": int(query_row.rows_seen or 0),
+                "staged_this_tick": 0,
+            }
         self.memory.note_window()
         await self._maybe_recycle_browser()
 
@@ -1562,6 +1838,18 @@ class SearchHarvestRunner:
             extractor = HybridExtractor(self.db, self.source, local=self.pipeline.local_engine)
             outcome = await extractor.extract_result_rows(html=page.html, search_map=search_map, base_url=page.url)
             rows = outcome.data.get("result_rows") or []
+            court_rows_dropped = 0
+            if rows:
+                matched_rows = filter_rows_for_citation_lookup(rows, query_json)
+                if len(matched_rows) != len(rows):
+                    logger.info(
+                        "PLS search harvest %s: %s of %s result row(s) are from another PLD court and are not staged",
+                        query_row.query_key,
+                        len(rows) - len(matched_rows),
+                        len(rows),
+                    )
+                court_rows_dropped = len(rows) - len(matched_rows)
+                rows = matched_rows
             repeated = 0
             fresh_rows: List[Dict[str, Any]] = []
             for row in rows:
@@ -1578,6 +1866,9 @@ class SearchHarvestRunner:
             repeat_pages = repeat_pages + 1 if rows and not fresh_rows else 0
             if site_total is None:
                 site_total = outcome.data.get("total_results_if_shown") or parse_total_results_from_html(page.html)
+            if court_rows_dropped and site_total is not None:
+                # Rows of other PLD courts are not this lookup's results.
+                site_total = max(0, int(site_total) - court_rows_dropped)
             lookup_keys: Set[str] = set()
             for row in fresh_rows:
                 lookup_keys.update(citation_keys_for_row(row))
@@ -1682,7 +1973,35 @@ class SearchHarvestRunner:
                         detail_resolved += 1
                         continue
                     route = {**route_base, "cursor": dict(cursor), "row_index": idx}
-                    detail = await self.pipeline.fetch_detail(detail_url)
+                    detail_throttle: Optional[str] = None
+                    try:
+                        detail = await self.pipeline.fetch_detail(detail_url)
+                    except ExplicitBlock as exc:
+                        if "429" not in str(exc) and "503" not in str(exc):
+                            raise
+                        detail = None
+                        detail_throttle = str(exc)[:120]
+                    if detail_throttle is None:
+                        detail_throttle = search_page_throttle_reason(detail)
+                    if detail_throttle:
+                        # A throttled detail page is not an empty or failed judgment. Stop here and
+                        # retry this row later; the query stays open.
+                        mark_query_throttled(query_row, cursor, detail_throttle)
+                        logger.warning(
+                            "PLS search harvest %s: detail throttled (%s); left pending with backoff",
+                            query_row.query_key,
+                            detail_throttle,
+                        )
+                        return {
+                            "query_key": query_row.query_key,
+                            "status": query_row.status,
+                            "paused": True,
+                            "throttled": True,
+                            "reason": query_row.last_error,
+                            "site_total_results": query_row.site_total_results,
+                            "rows_seen": int(rows_seen),
+                            "staged_this_tick": staged_this_tick,
+                        }
                     result = await self.pipeline.preserve_and_extract(detail, route, row)
                     failure = route.get("pls_detail_failure") if isinstance(route, dict) else None
                     if classify_persistent_annexure_stub(
@@ -2134,6 +2453,17 @@ class SearchHarvestRunner:
                 staged_this_tick=staged_this_tick,
                 out_of_time=out_of_time,
             )
+            if (
+                is_citation_only_query(query_row.query_json)
+                and not out_of_time
+                and citation_lookup_split_applied(search_map, query_row.query_json)
+            ):
+                # Only a lookup that was actually searched with Year + reporter + page is stamped.
+                # Notes editions and other forms that stay on the old query are not "split".
+                cursor = dict(query_row.cursor_json or {})
+                if cursor.get(CITATION_SPLIT_CURSOR_KEY) != CITATION_SPLIT_VERSION:
+                    cursor[CITATION_SPLIT_CURSOR_KEY] = CITATION_SPLIT_VERSION
+                    query_row.cursor_json = cursor
 
         return {
             "query_key": query_row.query_key,
