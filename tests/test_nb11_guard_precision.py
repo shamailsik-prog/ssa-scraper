@@ -204,3 +204,20 @@ def test_ocr_error_in_first_section_is_not_a_preceding_act():
          "section_text": "The following shall be inserted: An Act to provide for ports."},
     ]
     assert preceding_act_problems("Ports Act, 1908", rows) == []
+
+
+def test_historical_text_reproduced_in_unpaged_footnote_does_not_hold():
+    reproduced = (
+        "3 Omitted by the Factory Inspection (Amendment) Act, 2021.\n"
+        "Original is reproduced as under:\n"
+        "“(3) Any party aggrieved by a declaration made by the inspector may\n"
+        "prefer an appeal to the Government against such a declaration and the order on\n"
+        "appeal shall be final and shall not be opened to question in any Court.”\n"
+    )
+    source, _, _, stored = statute(reproduced)
+    assert missing_source_lines(stored, source) == []
+
+    dropped = "Every owner of a factory shall keep a register of all persons employed therein.\n"
+    source, _, _, stored = statute(reproduced + dropped)
+    stored[2]["section_text"] = stored[2]["section_text"].replace(dropped, "")
+    assert any(dropped.strip() in x for x in missing_source_lines(stored, source))

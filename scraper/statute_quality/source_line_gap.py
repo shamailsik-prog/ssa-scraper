@@ -424,6 +424,45 @@ def _ignored_lines(
         ):
             ignored.update(range(i, len(lines)))
             break
+    # Editorial footnotes sometimes reproduce the original wording of a repealed
+    # or substituted provision. That quoted historical text is not current body text.
+    for i in range(start, len(lines)):
+        match = re.search(
+            r"(?i)\b(?:original(?:ly)?(?:\s+(?:text|section|provision))?\s+)?"
+            r"(?:is\s+|was\s+)?reproduced\s+as\s+(?:under|follows)"
+            r"|\boriginal(?:\s+text)?\s+(?:read|reads)\s+(?:as\s+follows)?\s*:",
+            lines[i],
+        )
+        if not match:
+            continue
+        ignored.add(i)
+        opened = False
+        for j in range(i, min(len(lines), i + 61)):
+            segment = lines[j][match.end():] if j == i else lines[j]
+            if j > i:
+                if re.fullmatch(r"(?:page\s*)?\d{1,4}(?:\s*of\s*\d{1,4})?", segment, re.I):
+                    break
+                if re.match(r"(?i)^volume\s+[ivxlcdm\d]+\b", segment):
+                    break
+                if j > i + 2 and not opened:
+                    break
+                ignored.add(j)
+            for ch in segment:
+                if ch in "“":
+                    opened = True
+                elif ch == '"':
+                    if opened:
+                        opened = False
+                        ignored.add(j)
+                        segment = ""
+                        break
+                    opened = True
+                elif ch == "”" and opened:
+                    opened = False
+                    segment = ""
+                    break
+            if not segment or (j > i and not opened and any(q in lines[j] for q in "”\"")):
+                break
     return ignored
 
 
