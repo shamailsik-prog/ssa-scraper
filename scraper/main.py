@@ -42,6 +42,14 @@ async def lifespan(app: FastAPI):
         STARTUP_STATE["error"] = str(exc)[:500]
         logger.exception("database initialisation failed")
     yield
+    try:
+        # Human-login browsers live in this process until the operator completes or cancels them;
+        # close them on shutdown so Chromium does not outlive the API.
+        from scraper.auth.browser_login import registry as login_registry
+
+        await login_registry.close_all()
+    except Exception:
+        logger.exception("closing human-login browsers at shutdown failed")
     await engine.dispose()
 
 
