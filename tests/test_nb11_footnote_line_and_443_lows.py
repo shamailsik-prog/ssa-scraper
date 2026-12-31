@@ -90,6 +90,20 @@ def test_dropped_gazette_line_is_held_and_restored_text_is_not():
     assert not any(r.startswith("missing_source_line:") for r in ok.reasons)
 
 
+def test_publication_header_without_enactment_formula_is_not_a_missing_line():
+    source = (Path(__file__).parent / "fixtures" / "pas_sindh_act_no_xxxvi_2026.txt").read_text()
+    parsed = read_statute(source, "The Fatimiyah International University (FIU) at Karachi Act, 2026")
+    sections = [
+        {
+            "section_number": s["section_number"],
+            "section_title": s.get("section_title"),
+            "section_text": s["section_text"],
+        }
+        for s in parsed["sections"]
+    ]
+    assert missing_source_lines(sections, source) == []
+
+
 def test_selected_act_text_is_used_for_a_bundled_source():
     source = (FIX / "service_tribunals_1995_ocr.txt").read_text()
     bundle = json.loads((FIX / "service_tribunals_1995.json").read_text())

@@ -45,6 +45,19 @@ _CONTENTS = re.compile(r"(?im)^\s*(?:contents|table of contents|arrangement of s
 _BODY_START = re.compile(r"(?i)\b(?:it is expedient|whereas|enacted as follows|promulgated)\b")
 
 
+_DOCUMENT_FURNITURE = re.compile(
+    r"(?i)^\s*(?:"
+    r"(?:chapter|part)\s*[-–:]?\s*(?:[ivxlcdm]+|\d+)\s*[.:-]?\s*$"
+    r"|(?:it\s+is\s+hereby\s+)?enacted\s+as\s+follows\b.*"
+    r"|it\s+is\s+hereby\s+enacted\b.*"
+    r"|.*\bprinted\s+by\s+the\b.*"
+    r"|(?:.*\b)?revised\s+volume\s*$"
+    r"|\d{0,3}\s*(?:ins|sub|subs|rep|added|omitted)\.?\s+by\b.*"
+    r"|(?:sindh|punjab|balochistan)\s+act\s+no\.?\s+.*"
+    r")\s*$"
+)
+
+
 def _words(text: str) -> list[str]:
     text = (text or "").replace("\u00ad", "")
     text = re.sub(r"([A-Za-z])-\s*\n\s*([a-z])", r"\1\2", text)
@@ -69,7 +82,9 @@ def missing_source_lines(sections: Sequence[Any], source_text: Optional[str]) ->
     if not source_text or not sections:
         return []
     stored = "\n".join(
-        str(s.get("section_text") or "") for s in sections if isinstance(s, dict)
+        str(s.get("section_text") or "")
+        + "\n" + str(s.get("section_title") or "")
+        for s in sections if isinstance(s, dict)
     )
     sw = _words(stored)
     if len(sw) < 20:
@@ -89,10 +104,18 @@ def missing_source_lines(sections: Sequence[Any], source_text: Optional[str]) ->
         k += 1
     lines = joined
     start = 0
+    found_start = False
     for i, line in enumerate(lines):
         if _BODY_START.search(line):
             start = i
+            found_start = True
             break
+    if not found_start:
+        # Without a preamble or enactment formula, skip the publication header.
+        for i, line in enumerate(lines):
+            if re.match(r"^\s*\[?\s*1\s*\.\s+\S", line):
+                start = i
+                break
     seq: list[tuple[str, float]] = []
     in_notes = False
     for line in lines[start:]:
@@ -109,6 +132,8 @@ def missing_source_lines(sections: Sequence[Any], source_text: Optional[str]) ->
             in_notes = True
             continue
         if in_notes or _NOTE_CONT.search(line):
+            continue
+        if _DOCUMENT_FURNITURE.match(line):
             continue
         cov = _coverage(_words(line), g3, g2)
         if cov is None:

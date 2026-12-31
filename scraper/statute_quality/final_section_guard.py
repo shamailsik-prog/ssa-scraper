@@ -1,6 +1,6 @@
 """Hold a statute whose final section differs from the final section of its source.
 
-Removing the last section leaves no gap in the numbering. Act XXXIV of 2017 lost its
+Removing the last section leaves no gap in the numbering. The AJK amendment Act 34 of 2017 lost its
 final section 4, and the Sindh Private Security Act 2026 lost section 26. Compare the
 last stored section with the last heading in the source body and, when present, with
 the last entry of the arrangement-of-sections table.
@@ -22,7 +22,7 @@ _ENACT = re.compile(
     r"is[ \t]+hereby[ \t]+promulgated|promulgate[sd]?[ \t]+the[ \t]+following)"
 )
 _HEAD = re.compile(
-    r"^[ \t]*(?:(?:\d{1,3}|[lI])?[ \t]*\[[ \t]*)*"
+    r"^[ \t]*(?:\d{1,3}[ \t]*\[[ \t]*|[lI][ \t]*\[[ \t]*|\[[ \t]*)*"
     r"(?:(?:Section|Article|Sec\.)[ \t]+(?=\d))?"
     r"(\d{1,4})(?:[ \t]?[-–]?[ \t]?([A-Z]{1,2}))?[ \t]*"
     r"(?:\.|\.(?=\()|[-–](?=\s*[A-Z]))[ \t]*"
@@ -30,7 +30,7 @@ _HEAD = re.compile(
 )
 # A contents entry can omit the dot: "12 Repeal".
 _TOC_HEAD = re.compile(
-    r"^[ \t]*(?:(?:\d{1,3})?[ \t]*\[[ \t]*)*"
+    r"^[ \t]*(?:\d{1,3}[ \t]*\[[ \t]*|\[[ \t]*)*"
     r"(\d{1,4})(?:[-–]?([A-Z]{1,2}))?[ \t]*(?:\.|[-–]|(?=[ \t]+[A-Z\[]))[ \t]*"
     r"(?=[A-Z\[(“\"])"
 )

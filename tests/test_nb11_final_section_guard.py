@@ -88,3 +88,21 @@ def test_schedule_numbering_is_not_a_final_section():
         {"section_number": str(n), "section_text": "Text."} for n in (1, 2, 3)
     ] + [{"section_number": "SCHEDULE", "section_text": "Items."}]
     assert final_section_problems(sections, text) == []
+
+
+def test_repeated_opening_brackets_do_not_hide_the_final_section():
+    case = CASES["ajk_2017"]
+    source = case["source_text"] + "\n" + "[ " * 500 + "unnumbered text"
+    assert final_section_problems(case["after"], source) == []
+    assert final_section_problems(case["before"], source)
+
+
+def test_amended_bracketed_final_section_is_recognised():
+    source = (
+        "1. Short title. This Act may be called the Example Act.\n"
+        "2. Definitions. In this Act these definitions apply.\n"
+        "3[4[3. Repealed]]"
+    )
+    from scraper.statute_quality.final_section_guard import source_final_sections
+
+    assert source_final_sections(source)["body"] == "3"
