@@ -76,6 +76,10 @@ async def keepalive_pakistanlawsite_slots() -> Dict[str, Any]:
                     check = await verify_stored_session(manager, slot, playwright_browser_factory)
                 finally:
                     await lock.release()
+                if check.get("verdict") == "skipped":
+                    outcomes["probed"].append({"slot": slot.slot_number, "skipped": check.get("detail") or "paused"})
+                    logger.info("PLS keepalive skipped slot %s: %s", slot.slot_number, check.get("detail"))
+                    continue
                 alive = bool(check.get("alive"))
                 outcomes["probed"].append({"slot": slot.slot_number, "alive": alive, "verdict": check.get("verdict")})
                 if alive:
@@ -208,6 +212,10 @@ async def stall_watchdog_pakistanlawsite() -> Dict[str, Any]:
                     check = await verify_stored_session(manager, slot, playwright_browser_factory)
                 finally:
                     await lock.release()
+                if check.get("verdict") == "skipped":
+                    logger.info("PLS stall watchdog skipped slot %s: %s", slot.slot_number, check.get("detail"))
+                    recovery.append({"slot": slot.slot_number, "skipped": check.get("detail") or "paused"})
+                    continue
                 if not check.get("alive"):
                     await manager.mark_needs_human_login(slot.slot_number, "stall watchdog probe failed")
             recovery.append(await recover_slot(db, manager, slot))

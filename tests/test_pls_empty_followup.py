@@ -501,15 +501,17 @@ async def test_reopen_throttle_stops_on_first_429(db):
     with pytest.raises(CaseFilePaused):
         await p.fetch_detail(DETAIL)
     state = (await _pls_cfg(db))[guard.REOPEN_THROTTLE_KEY]
-    assert state["stopped"] is True
+    assert not state.get("stopped")
 
-    # Even after the timed backoff expires, the stopped reopen does not send another request.
+    # After the timed pause expires, the next request is allowed unless force-stopped.
     await _expire(db)
+    cfg = await _pls_cfg(db)
+    state = dict(cfg.get("pls_account_rate") or {})
+    state["fetches"] = [(datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()]
+    await _set(db, pls_account_rate=state)
     with pytest.raises(CaseFilePaused):
         await p.fetch_detail(DETAIL)
-    with pytest.raises(CaseFilePaused):
-        await p.fetch_results({}, {})
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("resumed", [False, True])

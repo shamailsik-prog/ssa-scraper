@@ -69,6 +69,18 @@ class LoginSession:
             await self.close()
             raise
 
+
+    async def _limit_auto_pls_request(self, kind: str) -> None:
+        """Automatic saved-credential sign-in loads PLS directly. Count and gate those loads.
+        A person using the dashboard login is not blocked here."""
+        if getattr(self, "started_by", "") != "auto-recovery":
+            return
+        if "pakistanlawsite" not in str(getattr(self, "login_url", "") or "").lower():
+            return
+        from scraper.pls_account_limit import before_pls_request
+
+        await before_pls_request(kind)
+
     async def _start(self) -> None:
         from playwright.async_api import async_playwright
 
@@ -82,6 +94,7 @@ class LoginSession:
         self._cdp.on("Page.screencastFrame", self._on_frame)
         await self._cdp.send("Page.enable")
         await self._cdp.send("Page.startScreencast", {"format": "jpeg", "quality": 60, "maxWidth": self.viewport["width"], "maxHeight": self.viewport["height"], "everyNthFrame": 2})
+        await self._limit_auto_pls_request("login_page")
         await self._page.goto(self.login_url, wait_until="domcontentloaded")
         # Static login pages may not repaint after load, so push one explicit frame
         # to avoid `next_frame()` timing out on first operator connect.
@@ -184,6 +197,7 @@ class LoginSession:
             target = str(event.get("url", ""))
             if urlsplit(target).hostname != urlsplit(self.login_url).hostname:
                 raise LoginSessionError("navigation outside the source host is not permitted")
+            await self._limit_auto_pls_request("login_navigate")
             await self._page.goto(target, wait_until="domcontentloaded")
         self.last_url = self._page.url
         return info
@@ -262,6 +276,7 @@ class LoginSession:
 
     async def is_authenticated_for(self, expected_url: str) -> Dict[str, Any]:
         """Prove the session can reach an authenticated target URL without a login bounce."""
+        await self._limit_auto_pls_request("login_check")
         try:
             await self._page.goto(
                 expected_url,

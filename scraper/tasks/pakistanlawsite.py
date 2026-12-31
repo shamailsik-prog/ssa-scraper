@@ -236,7 +236,19 @@ def _shared_pls_guard(kind: str):
 
             db = getattr(self, "db", None)
             source = getattr(self, "source", None)
-            if db is None or source is None or getattr(source, "source_name", None) != "PakistanLawSite":
+            source_name = None
+            if source is not None:
+                from sqlalchemy import inspect as sa_inspect
+                from sqlalchemy.exc import NoInspectionAvailable
+
+                try:
+                    source_name = sa_inspect(source).dict.get("source_name")
+                except NoInspectionAvailable:
+                    source_name = getattr(source, "source_name", None)
+                if source_name is None and isinstance(db, AsyncSession):
+                    await db.refresh(source, ["source_name"])
+                    source_name = source.source_name
+            if db is None or source is None or source_name != "PakistanLawSite":
                 return await fn(self, *args, **kwargs)
             if not isinstance(db, AsyncSession):
                 # Offline pipeline construction (unit tests): honour the source's in-memory state.
@@ -245,37 +257,21 @@ def _shared_pls_guard(kind: str):
                     raise CaseFilePaused(f"PLS paused until {until}: GetCaseFile backoff", until=until, kind=kind)
                 return await fn(self, *args, **kwargs)
 
-            url = str(args[0]) if kind == "detail" and args else str(kwargs.get("url") or "")
-            is_detail = kind == "detail" and bool(re.search(r"ReferenceCaseLawSearch", url, flags=re.IGNORECASE))
+            from scraper import pls_account_limit as account
 
             await guard.reset_expired_pause(db)
-            while True:
-                cfg = await guard.source_config(db)
-                until = guard.active_pause(cfg)
-                if until:
-                    raise CaseFilePaused(f"PLS paused until {until}: GetCaseFile backoff", until=until, kind=kind)
-                state = cfg.get(guard.REOPEN_THROTTLE_KEY)
-                if isinstance(state, dict) and state.get("enabled") and state.get("stopped"):
-                    raise CaseFilePaused(
-                        "PLS reopen stopped on the first throttle; review before restarting",
-                        until=None, kind=kind, rate_limited=True,
-                    )
-                if not is_detail:
-                    break
-                block = await guard.reserve_reopen_fetch(db)
-                if not block:
-                    break
-                delay = None
-                if block.get("until"):
-                    delay = (guard.iso(block["until"]) - datetime.now(timezone.utc)).total_seconds()
-                if delay is not None and not block.get("stopped") and delay <= 55 and block.get("reason") == "reopen spacing":
-                    await self.sleep(max(0.0, delay))
-                    continue
+            bound = account.bind_db(db)
+            try:
+                block = await account.reserve_account_fetch(kind)
+            finally:
+                account.unbind_db(bound)
+            if block:
                 raise CaseFilePaused(
                     f"PLS paused: {block.get('reason')}" + (f" until {block['until']}" if block.get("until") else ""),
                     until=block.get("until"), kind=kind, rate_limited=True,
                 )
-
+            token = account.mark_reserved()
+            call_bound = account.bind_db(db)
             try:
                 result = await fn(self, *args, **kwargs)
             except ExplicitBlock as exc:
@@ -286,6 +282,9 @@ def _shared_pls_guard(kind: str):
                         raise
                     raise CaseFilePaused(f"PLS throttled ({msg[:120]}); paused until {until}", until=until, kind=kind) from exc
                 raise
+            finally:
+                account.unbind_db(call_bound)
+                account.reset_reservation(token)
 
             if kind != "download":
                 reason = guard.page_throttle_reason(result)
@@ -703,6 +702,7 @@ class PakistanLawSitePipeline:
         return "full_judgment", None
 
     # ---------------------------------------------------------------- search map
+    @_shared_pls_guard("grid")
     async def ensure_search_map(self, *, archived_grid_start_row: int = 0) -> Dict[str, Any]:
         """Render the search surface once and map it. The rendered page is kept so the first
         citation-grid window can reuse it instead of loading the 10-16 MB CitationSearch DOM twice."""
@@ -1033,6 +1033,7 @@ class PakistanLawSitePipeline:
                 self.db, self.source, reporter_shard=self.reporter_shard
             )
 
+    @_shared_pls_guard("grid")
     async def _run_citation_grid_window(self, search_map: Dict[str, Any], limits: Dict[str, int]) -> Dict[str, Any]:
         await self._charge_page()
         cursor_key, cursor, row_offset = self._citation_grid_cursor()

@@ -153,7 +153,19 @@ async def reset_expired_pause(db: Any, *, now: Optional[datetime] = None) -> boo
     raw = cfg.get(PAUSE_KEY)
     end = iso(raw)
     if raw and end is not None and end <= now:
-        await write_config(db, {PAUSE_KEY: "", PAUSE_REASON_KEY: "", STREAK_KEY: 0})
+        from scraper.pls_account_limit import ACCOUNT_KEY, account_state
+
+        # Preserve the moment the pause ended: a 429 soon afterwards must escalate.
+        state = account_state(cfg)
+        ended = end.isoformat()
+        if state.get("pause_ended_at") != ended:
+            state["pause_ended_at"] = ended
+            state["requests_since_pause_end"] = 0
+            state["clean_since"] = ended
+        legacy = cfg.get(REOPEN_THROTTLE_KEY)
+        if not state.get("last_429_at") and isinstance(legacy, dict) and legacy.get("stopped"):
+            state["last_429_at"] = str(legacy.get("stopped_at") or ended)
+        await write_config(db, {PAUSE_KEY: "", PAUSE_REASON_KEY: "", STREAK_KEY: 0, ACCOUNT_KEY: state})
         await db.commit()
         return True
     return False
@@ -174,35 +186,15 @@ def new_reopen_throttle(*, rate: int = REOPEN_RATE_PER_HOUR) -> Dict[str, Any]:
 
 
 async def mark_reopen_stop(db: Any, reason: str) -> None:
-    cfg = await source_config(db)
-    state = cfg.get(REOPEN_THROTTLE_KEY)
-    if isinstance(state, dict) and state.get("enabled"):
-        cfg = await source_config(db, lock=True)
-        state = dict(cfg.get(REOPEN_THROTTLE_KEY) or {})
-        if state.get("enabled"):
-            state["stopped"] = True
-            state["stopped_reason"] = str(reason)[:200]
-            state["stopped_at"] = datetime.now(timezone.utc).isoformat()
-            await write_config(db, {REOPEN_THROTTLE_KEY: state})
+    """Kept for callers. A throttle is now a timed escalating pause, not a persistent stop."""
+    return None
 
 
 async def record_throttle(db: Any, reason: str, retry_after: Optional[float] = None, *, now: Optional[datetime] = None) -> str:
-    """Pause every PLS task on the account and commit so a caller's rollback cannot lose it."""
-    now = now or datetime.now(timezone.utc)
-    pause = DEFAULT_PAUSE
-    if retry_after and retry_after > 0:
-        pause = max(pause, timedelta(seconds=retry_after))
-    until = now + pause
-    cfg = await source_config(db, lock=True)
-    existing = active_pause(cfg, now=now)
-    if existing:
-        existing_dt = iso(existing)
-        if existing_dt is not None and existing_dt > until:
-            until = existing_dt
-    await mark_reopen_stop(db, reason)
-    await write_config(db, {PAUSE_KEY: until.isoformat(), PAUSE_REASON_KEY: str(reason)[:200]})
-    await db.commit()
-    return until.isoformat()
+    """Pause every PLS task with the escalating timed backoff. Does not latch a persistent stop."""
+    from scraper.pls_account_limit import record_account_throttle
+
+    return await record_account_throttle(reason, retry_after, now=now)
 
 
 def reopen_block(cfg: Optional[Dict[str, Any]], *, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:

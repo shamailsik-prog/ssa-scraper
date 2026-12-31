@@ -134,7 +134,7 @@ def looks_authenticated(page) -> bool:
     return check_page_login_required_reason(page.html or "", page.url or "") is None
 
 
-async def verify_stored_session(manager: SessionManager, slot: BrowserSessionSlot, browser_factory: Callable) -> Dict[str, Any]:
+async def verify_stored_session(manager: SessionManager, slot: BrowserSessionSlot, browser_factory: Callable, db=None) -> Dict[str, Any]:
     """Open the slot's stored session and load the authenticated search page. Returns
     {"alive": bool, "verdict": kind, "landed": url}; site answers never raise."""
     state = manager.load_storage_state(slot)
@@ -142,7 +142,25 @@ async def verify_stored_session(manager: SessionManager, slot: BrowserSessionSlo
     renewed_state = None
     try:
         from scraper.pls_navigation import pls_check_url
+        from scraper.pls_account_limit import probe_allowed
 
+        from scraper.pls_account_limit import bind_db, unbind_db
+
+        bound = bind_db(db if db is not None else getattr(manager, "db", None))
+        try:
+            blocked = await probe_allowed("session_probe")
+        except Exception:
+            unbind_db(bound)
+            raise
+        if blocked:
+            logger.info("PLS session probe skipped: %s", blocked.get("reason"))
+            return {
+                "alive": False,
+                "verdict": "skipped",
+                "detail": str(blocked.get("reason") or "paused"),
+                "landed": None,
+                "skipped": True,
+            }
         page = await browser.goto(pls_check_url())
         exporter = getattr(browser, "export_storage_state", None)
         if callable(exporter):
@@ -153,6 +171,10 @@ async def verify_stored_session(manager: SessionManager, slot: BrowserSessionSlo
     except Exception as exc:  # navigation error or disconnect: not verified, retry later
         return {"alive": False, "verdict": "navigation_error", "detail": str(exc)[:300], "landed": None}
     finally:
+        try:
+            unbind_db(bound)
+        except Exception:
+            pass
         try:
             await browser.close()
         except Exception:
@@ -349,6 +371,8 @@ async def recover_slot(
         # 1. The stored session may still be alive once the account has cooled down.
         if can_verify:
             check = await verify_stored_session(manager, slot, browser_factory)
+            if check.get("verdict") == "skipped":
+                return {**outcome, "skipped": "PLS pause or account rate limit; session probe not sent"}
             outcome["verify"] = check
             if check["verdict"] == "block":
                 await manager.halt_source(f"explicit block while re-verifying slot {slot.slot_number}: {check.get('detail')}", slot_number=slot.slot_number)
@@ -371,6 +395,17 @@ async def recover_slot(
 
         # 2. Sign in again with the credentials the operator saved for this slot.
         if credentials:
+            from scraper.pls_account_limit import probe_allowed
+
+            from scraper.pls_account_limit import bind_db, unbind_db
+
+            bound = bind_db(db)
+            try:
+                blocked = await probe_allowed("login_recovery")
+            finally:
+                unbind_db(bound)
+            if blocked:
+                return {**outcome, "skipped": "PLS pause or account rate limit; sign-in not sent"}
             try:
                 relogin = await sign_in_with_saved_credentials(manager, slot, credentials, registry_factory)
             except Exception as exc:  # browser launch / navigation failure: count the attempt, back off, never loop every 5 minutes
