@@ -7,7 +7,8 @@ Checks, each of which *holds* or *flags* and never hides, quarantines or deletes
 * source-Act guard: the Act named by the source document's own short-title clause must
   match the stored short title and year;
 * incomplete-Act guard: an Act that starts at a schedule, or has no section 1, or
-  has no short title while a schedule is present, is held;
+  has no short title while a schedule is present, or stores schedule material
+  under the number 1, is held;
 * duplicate section numbers are held by the same section-number guard as gaps.
 
 A held staging row goes back to `pending` with the reason recorded in
@@ -328,6 +329,50 @@ def _is_schedule_text(text: str) -> bool:
     return bool(re.match(r"^\s*(?:the\s+)?(?:schedule|annex|annexure|appendix)\b", text or "", re.IGNORECASE))
 
 
+_OPENING_SECTION_RE = re.compile(
+    r"\bshort\s*title\b"
+    r"|\b(?:may|shall)\s+(?:be\s+)?(?:called|callcd|cited|known\s+as)\b"
+    r"|\bcited\s+as\b"
+    r"|\b(?:title|commencement|preliminary)\b",
+    re.IGNORECASE,
+)
+_FIRST_SCHEDULE_HEADER_RE = re.compile(
+    r"^[ \t]*(?:[\[(][ \t]*)?(?:"
+    r"(?:the[ \t]+)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)"
+    r"[ \t]+(?:schedule|statutes|regulations)"
+    r"|(?:the[ \t]+)?schedule(?:[ \t]*[-:\u2013]?[ \t]*(?:[IVX]+|\d+|[A-Z]))?"
+    r"|(?:the[ \t]+)?(?:annex(?:ure)?|appendix)"
+    r")[ \t]*[\])]?[ \t]*[.:]?[ \t]*$",
+    re.IGNORECASE,
+)
+
+
+def _schedule_as_section_one(rows: Sequence[Any]) -> bool:
+    """Section 1 is schedule material, even though it carries the number 1.
+
+    Schedules restart their own numbering. When extraction labels the first
+    schedule item as section 1, the item usually follows the end of the Act.
+    Require several preceding numbered sections so a stray misplaced row does
+    not hold. A genuine opening clause is exempt, wherever it appears.
+    """
+    preceding: set[int] = set()
+    for s in rows:
+        label = _section_label(s).rstrip(".")
+        body = _section_body(s)
+        title = str(s.get("section_title") or "") if isinstance(s, dict) else ""
+        if label == "1" and isinstance(s, dict):
+            opening = title + "\n" + body[:500]
+            first_line = body.lstrip().split("\n", 1)[0]
+            explicit = bool(_FIRST_SCHEDULE_HEADER_RE.match(title) or
+                            _FIRST_SCHEDULE_HEADER_RE.match(first_line))
+            if (len(preceding) >= 3 or explicit) and not _OPENING_SECTION_RE.search(opening):
+                return True
+        n = _section_int(label)
+        if n is not None and n >= 2:
+            preceding.add(n)
+    return False
+
+
 def incomplete_act_problems(sections: Sequence[Any], source_text: Optional[str]) -> list[str]:
     """An Act that starts at a schedule, or has no short title, or has no section 1.
 
@@ -361,6 +406,8 @@ def incomplete_act_problems(sections: Sequence[Any], source_text: Optional[str])
     ) or bool(re.search(r"(?m)^\s*SCHEDULE\b", joined))
     if not has_short_title and has_schedule:
         problems.append("incomplete_act: no short title")
+    if _schedule_as_section_one(rows):
+        problems.append("incomplete_act: section 1 contains schedule material or misplaced later text")
     return problems
 
 
