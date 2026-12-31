@@ -33,6 +33,10 @@ from scraper.document_validation import (
     validate_statute_reconciled_json,
 )
 from scraper.statute_quality.section_reextract import _parseable_rows, gate_section_reextract
+from scraper.statute_quality.promotion_guards import (
+    evaluate_promotion_guards,
+    find_normalized_duplicates,
+)
 from scraper.statute_quality.section_reextract_apply import (
     before_rows_for_promote,
     clear_reextract_snapshot,
@@ -49,6 +53,7 @@ from scraper.extractors.judgment_guards import (
 from scraper.extractors.login_surface_stub import is_login_surface_stub
 from scraper.fetchers import canonical_text_hash, sha256_text
 from scraper.models import (
+    DocumentQuarantine,
     Citation,
     CorpusMetadata,
     Court,
@@ -2115,6 +2120,77 @@ async def reconcile_citation_statute_residual_smoke(
     return result
 
 
+# --------------------------------------------------------------------------- NB-11 promotion guards
+async def _visible_statute_identity_rows(db: AsyncSession) -> list[tuple[Any, Optional[str], Optional[int], Optional[str]]]:
+    """(id, name, year, jurisdiction) of corpus statutes that are not hidden."""
+    hidden = exists(
+        select(DocumentQuarantine.doc_id).where(
+            DocumentQuarantine.doc_type == "statute",
+            DocumentQuarantine.doc_id == Statute.id,
+        )
+    )
+    rows = (await db.execute(select(Statute.id, Statute.name, Statute.year_enacted, Statute.jurisdiction).where(~hidden))).all()
+    return [(r[0], r[1], r[2], r[3]) for r in rows]
+
+
+async def _hold_statute_staging(db: AsyncSession, st: StatutesStaging, decision) -> str:
+    """Hold a staging row for review without quarantining or hiding anything.
+
+    Status goes back to pending so the batch promoter does not pick it up again;
+    the reason is kept on the staging row itself.
+    """
+    st.status = "pending"
+    st.quarantine_reason = decision.reason_text[:1000]
+    errors = list(st.validation_errors or []) if isinstance(st.validation_errors, list) else []
+    errors.append(
+        {
+            "hold": True,
+            "reasons": list(decision.reasons),
+            "duplicate_ids": [str(x) for x in decision.duplicate_ids],
+            "missing_sections": list(decision.gaps),
+        }
+    )
+    st.validation_errors = errors
+    await db.flush()
+    logger.info("statute promotion held for staging %s: %s", st.id, decision.reason_text)
+    return "held"
+
+
+async def rename_statute(
+    db: AsyncSession,
+    statute_id: UUID,
+    new_name: str,
+    *,
+    new_year: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Rename a stored statute unless the new normalized title + year + jurisdiction
+    already belongs to another visible statute. On a collision the rename is not applied
+    and both rows are flagged (quality_flag_duplicate_name). Nothing is hidden or deleted.
+    """
+    statute = (await db.execute(select(Statute).where(Statute.id == statute_id))).scalars().first()
+    if statute is None:
+        return {"result": "missing"}
+    new_name = (new_name or "").strip()
+    if not new_name:
+        return {"result": "rejected", "reason": "empty name"}
+    year = new_year if new_year is not None else statute.year_enacted
+    rows = await _visible_statute_identity_rows(db)
+    dups = find_normalized_duplicates(new_name, year, statute.jurisdiction, rows, exclude_id=statute.id)
+    if dups:
+        statute.quality_flag_duplicate_name = True
+        for other in (await db.execute(select(Statute).where(Statute.id.in_(dups)))).scalars().all():
+            other.quality_flag_duplicate_name = True
+        await db.flush()
+        return {"result": "held", "reason": "duplicate_normalized_title_year_jurisdiction", "duplicate_ids": [str(x) for x in dups]}
+    statute.name = new_name
+    statute.canonical_name_key = _statute_canonical_name_key_for_name(new_name)
+    if new_year is not None:
+        statute.year_enacted = new_year
+    await db.flush()
+    return {"result": "renamed", "name": new_name}
+
+
+
 async def promote_statute_staging(
     db: AsyncSession,
     st: StatutesStaging,
@@ -2520,6 +2596,40 @@ async def promote_statute_staging(
                 },
             )
             return "quarantined"
+    # NB-11 guards: duplicate (normalized title + year + jurisdiction), section gaps,
+    # and source-Act mismatch. A failing row is held (status pending), never quarantined.
+    guard_target = None if created_new_statute else statute
+    if guard_target is not None:
+        guard_jurisdiction = guard_target.jurisdiction
+    else:
+        _detail = data.get("detail_url")
+        guard_jurisdiction = resolve_statute_jurisdiction(
+            source_name=st.source_name,
+            source_url=st.source_url,
+            detail_url=_detail if isinstance(_detail, str) else None,
+            explicit=data.get("jurisdiction"),
+            text=st.raw_text,
+            act_no=data.get("act_no") if isinstance(data.get("act_no"), str) else None,
+        ) or "Federal"
+    guard_source_text = st.raw_text or "\n".join(
+        str(x.get("section_text") or "") for x in parseable_sections if isinstance(x, dict)
+    )
+    guard_decision = evaluate_promotion_guards(
+        name=name,
+        year=incoming_year,
+        jurisdiction=guard_jurisdiction,
+        sections=parseable_sections,
+        source_text=guard_source_text,
+        existing_rows=await _visible_statute_identity_rows(db),
+        target_id=guard_target.id if guard_target is not None else None,
+    )
+    if guard_decision.hold:
+        if guard_decision.duplicate_ids:
+            for other in (
+                await db.execute(select(Statute).where(Statute.id.in_(guard_decision.duplicate_ids)))
+            ).scalars().all():
+                other.quality_flag_duplicate_name = True
+        return await _hold_statute_staging(db, st, guard_decision)
     if created_new_statute:
         act_no = data.get("act_no")
         detail_url = data.get("detail_url")
@@ -2760,7 +2870,7 @@ async def promote_staging_records(limit: int = 200, *, source_name: Optional[str
     from scraper.heartbeat import beat
 
     await beat("promotion")
-    counts = {"promoted": 0, "duplicate": 0, "quarantined": 0, "statutes_promoted": 0, "statutes_duplicate": 0, "statutes_quarantined": 0}
+    counts = {"promoted": 0, "duplicate": 0, "quarantined": 0, "statutes_promoted": 0, "statutes_duplicate": 0, "statutes_quarantined": 0, "statutes_held": 0}
     more_extracted_pending = False
     async with SessionLocal() as db:
         unqueued = (
