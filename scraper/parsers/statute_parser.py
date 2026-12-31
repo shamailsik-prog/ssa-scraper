@@ -12,12 +12,17 @@ Context: PostgreSQL 16 + pgvector, FastAPI, Celery, httpx, BeautifulSoup,
 """
 
 import re
+from contextvars import ContextVar
 import logging
 from typing import List, Dict, Match, Optional, Sequence, Tuple
 from urllib.parse import urlparse, unquote
 from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
+
+_COMMA_SPLIT_CONTEXT: ContextVar = ContextVar("comma_split_context", default=None)
+_COMMA_REPAIR_ACTIVE: ContextVar = ContextVar("comma_repair_active", default=False)
+_COMMA_MARK = chr(0xE000)
 
 # ---------------------------------------------------------------------------
 # Known Pakistani Statutes - canonical mapping
@@ -2196,6 +2201,13 @@ _AMENDING_CLAUSE_COMMA_RE = re.compile(
 
 def _repair_amending_clause_comma_headings(text: str) -> str:
     """Turn ``2, In the said Ordinance`` into the period heading the splitter accepts."""
+    if _COMMA_SPLIT_CONTEXT.get() and not _COMMA_REPAIR_ACTIVE.get():
+        active = _COMMA_REPAIR_ACTIVE.set(True)
+        try:
+            return _legacy_comma_repair(text, _repair_amending_clause_comma_headings)
+        finally:
+            _COMMA_REPAIR_ACTIVE.reset(active)
+
     return _AMENDING_CLAUSE_COMMA_RE.sub(r"\g<indent>\g<n>. ", text)
 
 
@@ -2485,10 +2497,24 @@ def _split_result_is_bad(sections: List[Dict[str, str]]) -> bool:
         return True
     if any(len(section.get("section_text") or "") >= 5000 for section in sections):
         return True
-    try:
-        ints = [int(number) for number in numbers]
-    except ValueError:
-        return True
+    # Lettered inserts (5A, 5-A, 5-B) continue the base section; they do not
+    # make an otherwise complete split invalid.
+    ints: List[int] = []
+    suffixes: Dict[int, List[str]] = {}
+    for number in numbers:
+        if number.isdigit():
+            ints.append(int(number))
+            continue
+        m = re.fullmatch(r"([1-9][0-9]*)[-–]?([A-Z]{1,2})", number)
+        if not m:
+            return True
+        base, suffix = int(m.group(1)), m.group(2)
+        if not ints or ints[-1] != base:
+            return True
+        previous = suffixes.setdefault(base, [])
+        if previous and suffix <= previous[-1]:
+            return True
+        previous.append(suffix)
     return ints != list(range(1, len(ints) + 1))
 
 
@@ -2518,6 +2544,13 @@ def _repair_ocr_comma_section_headings(text: str) -> str:
     section 2 as ``3,`` and then prints ``3,`` again; the jump of two is that
     misread. A wider gap keeps the printed number. ``12, Penalties.—`` stays 12.
     """
+    if _COMMA_SPLIT_CONTEXT.get() and not _COMMA_REPAIR_ACTIVE.get():
+        active = _COMMA_REPAIR_ACTIVE.set(True)
+        try:
+            return _legacy_comma_repair(text, _repair_ocr_comma_section_headings)
+        finally:
+            _COMMA_REPAIR_ACTIVE.reset(active)
+
     events: List[Tuple[str, int, Match[str]]] = []
     for match in _OCR_COMMA_HEADING_RE.finditer(text):
         events.append(("comma", match.start(), match))
@@ -2913,7 +2946,228 @@ def _with_schedule_section(
     return stored
 
 
+
+_COMMA_LINE = re.compile(r"[ \t]*[“”\"'‘’]?[ \t]*[1-9]\d{0,2}(?:[-–][A-Z]{1,2})?[ \t]*,")
+
+
+def _legacy_comma_repair(text: str, repair):
+    """Keep older comma repairs from splitting excluded numbered entries."""
+    excluded = _COMMA_SPLIT_CONTEXT.get()
+    if not excluded or not text or "," not in text:
+        return repair(text)
+    if _COMMA_MARK in text:
+        return repair(text)
+    lines = text.split("\n")
+    masked = False
+    for i, line in enumerate(lines):
+        if " ".join(line.split()) in excluded:
+            pos = line.find(",")
+            if pos >= 0:
+                lines[i] = line[:pos] + _COMMA_MARK + line[pos + 1:]
+                masked = True
+    if not masked:
+        return repair(text)
+    return repair("\n".join(lines)).replace(_COMMA_MARK, ",")
+
+
+def _ll(value: object) -> str:
+    from scraper.statute_quality.section_sequence import _canonical
+    return _canonical(value)
+
+
+def _ll_order(value: object):
+    m = re.fullmatch(r"(\d+)(?:-([A-Z]+))?", _ll(value))
+    return (int(m.group(1)), m.group(2) or "") if m else None
+
+
+def _make_lettered_section(label: str, body: str, statute_name: Optional[str]) -> Dict[str, str]:
+    section = _make_section_dict(label, "", body, statute_name or "")
+    n, suffix = label.split("-", 1)
+    first = body.strip().splitlines()[0] if body.strip() else ""
+    m = re.match(
+        r"^.*?" + re.escape(n) + r"[ \t]*[-–—]?[ \t]*" + re.escape(suffix)
+        + r"(?![A-Za-z])(?:[ \t]*[.,:)\-–—]{1,3})?[ \t]*(.*)$",
+        first, re.IGNORECASE,
+    )
+    if m:
+        title = m.group(1).strip()
+        if not title:
+            title = next((line.strip() for line in body.strip().splitlines()[1:] if line.strip()), "")
+        if title:
+            section["section_title"] = _normalize_whitespace(title)[:60]
+    return section
+
+
+def _recover_lettered_sections(text: str, sections: List[Dict[str, str]], statute_name: Optional[str]) -> List[Dict[str, str]]:
+    """Restore the Act's own lettered sections that the ordinary heading matcher missed."""
+    if not isinstance(text, str) or not text or _is_html(text) or not sections:
+        return sections
+    if not re.search(r"[0-9][ \t]*[-–—]?[ \t]*[A-Z]", text):
+        return sections
+    from scraper.statute_quality.section_sequence import source_section_headings, _region, _DIST
+
+    headings = source_section_headings(text)
+    missing = [h for h in headings if "-" in h["number"] and not h.get("synthetic")]
+    if not missing:
+        return sections
+    lines = text.replace("\f", "\n").replace("\r", "\n").replace("\xa0", " ").split("\n")
+    out = list(sections)
+
+    def position(label: str):
+        return next((i for i, s in enumerate(out) if _ll(s.get("section_number")) == label), None)
+
+    for hi, h in enumerate(headings):
+        label = h["number"]
+        if "-" not in label or h.get("synthetic") or position(label) is not None:
+            continue
+        n, suffix = label.split("-", 1)
+        start = h["line"]
+        if start >= len(lines) or lines[start].strip() != h["text"].strip():
+            continue
+        end = headings[hi + 1]["line"] if hi + 1 < len(headings) else len(lines)
+        for j in range(start + 1, end):
+            line = lines[j].strip()
+            if line and (
+                _DIST.match(line)
+                or _region(line)
+                or re.match(str(int(n) + 1) + r"[ \t]*[.,:][ \t]+", line)
+                or re.search(r"(?i)\benacted[ \t]+as[ \t]+follows\b", line)
+            ):
+                end = j
+                break
+        block = [line.strip() for line in lines[start:end] if line.strip()]
+        while len(block) > 1 and (
+            block[-1].isdigit()
+            or re.fullmatch(r"(?i)page[ \t]+[0-9]+(?:[ \t]+of[ \t]+[0-9]+)?", block[-1])
+            or re.fullmatch(r"(?i)volume[ \t]+.*", block[-1])
+        ):
+            block.pop()
+        body = "\n".join(block)
+        preceding = None
+        for prev in reversed(headings[:hi]):
+            preceding = position(prev["number"])
+            if preceding is not None:
+                break
+        if preceding is None or not body:
+            continue
+
+        head = re.compile(
+            r"(?:(?:[*]|[0-9]{1,2})[ \t]*\[|\[)?"
+            + re.escape(n) + r"[ \t]*[-–—]?[ \t]*" + re.escape(suffix)
+            + r"(?![A-Za-z])(?:[ \t]*[.,:)\-–—]{1,3})?[ \t]*"
+        )
+        first = head.match(body)
+        content = body[first.end():] if first else body
+        words = re.findall(r"[A-Za-z0-9]+", content)[:8]
+        if not words:
+            continue
+        probe = " ".join(w.lower() for w in words)
+
+        container = None
+        for i, s in enumerate(out):
+            stored_words = " ".join(re.findall(r"[a-z0-9]+", (s.get("section_text") or "").lower()))
+            if probe in stored_words:
+                container = i
+                break
+
+        if container is not None:
+            stored = out[container].get("section_text") or ""
+            key = _ll_order(out[container].get("section_number"))
+            if container != preceding and (key is None or key[0] != int(n)):
+                continue
+            # Find the same provision in the stored section and separate it there.
+            content_re = re.compile(
+                r"[^A-Za-z0-9]+".join(re.escape(w) for w in words), re.IGNORECASE
+            )
+            hit = content_re.search(stored)
+            if hit is None or hit.start() == 0:
+                continue
+            before = stored[:hit.start()]
+            label_hit = re.search(
+                r"(?:" + head.pattern + r")$", before, re.IGNORECASE
+            )
+            cut = hit.start()
+            if label_hit is not None:
+                candidate = label_hit.start()
+                if candidate == 0 or before[candidate - 1].isspace():
+                    cut = candidate
+            if cut <= 0:
+                continue
+            tail = stored[cut:]
+            if cut == hit.start():
+                # The existing text is present without a heading. Keep it where
+                # it is only if it cannot be separated safely; otherwise replace
+                # that tail with the source provision.
+                tail = body if " ".join(tail.split()).strip() and len(tail.split()) <= len(body.split()) + 3 else tail
+            out[container] = dict(out[container])
+            out[container]["section_text"] = stored[:cut].rstrip()
+            out.insert(container + 1, _make_lettered_section(label, tail.strip(), statute_name))
+            continue
+
+        insert_at = preceding + 1
+        wanted = _ll_order(label)
+        while insert_at < len(out):
+            key = _ll_order(out[insert_at].get("section_number"))
+            if key is not None and wanted is not None and key[0] == wanted[0] and key < wanted:
+                insert_at += 1
+                continue
+            break
+        out.insert(insert_at, _make_lettered_section(label, body, statute_name))
+    return out
+
+
 def split_into_sections(text: str, statute_name: Optional[str] = None) -> List[Dict[str, str]]:
+    """Split a statute, including comma headings and lettered sections."""
+    sections = _split_into_sections_with_comma_repair(text, statute_name)
+    return _recover_lettered_sections(text, sections, statute_name)
+
+
+def _split_into_sections_with_comma_repair(text: str, statute_name: Optional[str] = None) -> List[Dict[str, str]]:
+    """Split a statute, also recognising its own headings printed with a comma."""
+    if not isinstance(text, str) or not text or "," not in text or _is_html(text):
+        return _split_into_sections_without_comma_repair(text, statute_name)
+    from scraper.statute_quality.section_sequence import comma_heading_lines, excluded_comma_lines, rewrite_comma_headings
+
+    normalized = text.replace("\f", "\n").replace("\r", "\n").replace("\xa0", " ")
+    accepted = comma_heading_lines(text)
+    excluded = set()
+    accepted_texts = set()
+    lines = normalized.split("\n")
+    for i in excluded_comma_lines(text):
+        if _COMMA_LINE.match(lines[i]):
+            excluded.add(" ".join(lines[i].split()))
+    for i in accepted:
+        accepted_texts.add(" ".join(lines[i].split()))
+    excluded -= accepted_texts
+    rewritten, changed = rewrite_comma_headings(text)
+    token = _COMMA_SPLIT_CONTEXT.set(excluded)
+    try:
+        sections = _split_into_sections_without_comma_repair(rewritten, statute_name)
+    finally:
+        _COMMA_SPLIT_CONTEXT.reset(token)
+
+    # Preserve the punctuation printed in the source.
+    if changed:
+        new_lines = rewritten.split("\n")
+        originals = [
+            (" ".join(new_lines[i].split()), " ".join(lines[i].split()))
+            for i in sorted(accepted)
+        ]
+        for section in sections:
+            parts = (section.get("section_text") or "").split("\n")
+            for j, line in enumerate(parts):
+                key = " ".join(line.split())
+                for replacement, original in originals:
+                    if key == replacement or (key.startswith(replacement + " ")):
+                        pos = line.find(".")
+                        if pos >= 0:
+                            parts[j] = line[:pos] + "," + line[pos + 1:]
+                        break
+            section["section_text"] = "\n".join(parts)
+    return sections
+
+
+def _split_into_sections_without_comma_repair(text: str, statute_name: Optional[str] = None) -> List[Dict[str, str]]:
     """Split a statute, preferring an amendment Act's own clauses when the
     ordinary heading scan collapsed or numbered the principal's sections.
 

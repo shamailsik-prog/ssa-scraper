@@ -76,11 +76,25 @@ def test_pls_seed_snowball_beat_key_registered_with_search_harvest(monkeypatch):
     monkeypatch.setattr(settings, "PLS_SEARCH_HARVEST_ENABLED", True)
     import importlib
 
+    from celery import _state
+
     from scraper.tasks import celery_app
 
-    importlib.reload(celery_app)
-    assert "pls-seed-snowball" in celery_app.app.conf.beat_schedule
-    assert celery_app.app.conf.beat_schedule["pls-seed-snowball"]["kwargs"]["limit"] == 200
+    # Restore the shared module afterwards: other test modules hold the original app.
+    original_module = dict(celery_app.__dict__)
+    original_default = _state.default_app
+    original_current = _state.get_current_app()
+    try:
+        importlib.reload(celery_app)
+        assert "pls-seed-snowball" in celery_app.app.conf.beat_schedule
+        assert celery_app.app.conf.beat_schedule["pls-seed-snowball"]["kwargs"]["limit"] == 200
+    finally:
+        celery_app.__dict__.clear()
+        celery_app.__dict__.update(original_module)
+        _state.set_default_app(original_default)
+        original_current.set_current()
+
+    assert celery_app.app is original_module["app"]
 
 
 def test_pls_seed_snowball_is_login_only_beat_entry():

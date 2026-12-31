@@ -149,6 +149,8 @@ async def test_promotion_holds_source_act_mismatch(db):
 @pytest.mark.asyncio
 async def test_promotion_passes_when_source_matches(db):
     raw = "1. Short title.- (1) This Act may be called the Azad Jammu and Kashmir Finance Act, 2026."
+    # The promoted sections must end at the same section as the source.
+    raw += "\n" + "\n".join(s["section_text"] for s in _sections(2, 3))
     st = await _staging(db, "Azad Jammu and Kashmir Finance Act, 2026", 2026, _sections(1, 2, 3), raw_text=raw)
     assert await promote_statute_staging(db, st) == "promoted"
 

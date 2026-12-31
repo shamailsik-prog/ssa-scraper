@@ -66,6 +66,10 @@ async def resolve(item_id: str, body: Resolution, db: AsyncSession = Depends(get
         raise HTTPException(409, "already reviewed")
     if body.resolution not in ("promoted", "rejected"):
         raise HTTPException(422, "resolution must be promoted|rejected")
+    if item.kind == "statute_hold" and body.corrected:
+        # L2: a held statute is released or rejected as stored. Corrected fields are
+        # not applied to a statute_hold, so accepting them would silently ignore them.
+        raise HTTPException(422, "corrected fields are not accepted when resolving a statute_hold")
     if item.kind == "treatment" and body.resolution == "promoted" and item.treatment_candidate:
         c = item.treatment_candidate
         db.add(Treatment(citing_judgment_id=c["citing_judgment_id"], cited_citation=c["cited_citation"], label=c["label"], confidence=1.0, evidence_passage=c["evidence_passage"][:400], method=c.get("method", "deterministic"), reviewed=True))

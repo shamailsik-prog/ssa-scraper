@@ -1251,17 +1251,45 @@ def evaluate_promotion_guards(
             + ",".join(str(x) for x in d.duplicate_ids[:5])
         )
     d.gaps = section_number_gaps(sections, prior_sections)
-    if d.gaps:
-        shown = ",".join(str(g) for g in d.gaps[:20])
+    from scraper.statute_quality.section_sequence import lettered_section_gaps
+    from scraper.statute_quality.source_completeness import staged_list_is_partial
+
+    lettered_gaps = lettered_section_gaps(sections, source_text, prior_sections)
+    if source_text and staged_list_is_partial(sections, source_text):
+        # Partial payloads are judged only against their prior stored version.
+        lettered_gaps = lettered_section_gaps(sections, None, prior_sections)
+    if d.gaps or lettered_gaps:
+        def gap_order(value: Any):
+            m = re.match(r"(\d+)(?:-([A-Z]+))?", str(value))
+            return (int(m.group(1)), m.group(2) or "") if m else (9999, str(value))
+        all_gaps = sorted([*d.gaps, *lettered_gaps], key=gap_order)
+        shown = ",".join(str(g) for g in all_gaps[:20])
         d.reasons.append(f"section_number_gap: missing {shown}")
     d.duplicates = section_number_duplicates(sections)
     if d.duplicates:
         d.reasons.append("section_number_duplicate: " + ",".join(d.duplicates[:20]))
     d.incomplete = incomplete_act_problems(sections, source_text)
     d.reasons.extend(d.incomplete)
+    from scraper.statute_quality.final_section_guard import final_section_problems
+
+    d.reasons.extend(final_section_problems(sections, source_text))
+    from scraper.statute_quality.section_sequence import separate_section_problems
+
+    d.reasons.extend(separate_section_problems(sections, source_text))
     from scraper.statute_quality.bundled_act_guard import bundled_act_problems
 
     d.reasons.extend(bundled_act_problems(name, sections, source_text))
+    from scraper.statute_quality.bundled_act_guard import (
+        preceding_act_problems,
+        schedule_as_sections_problems,
+    )
+
+    d.reasons.extend(preceding_act_problems(name, sections))
+    d.reasons.extend(schedule_as_sections_problems(sections))
+    from scraper.statute_quality.source_line_gap import missing_source_lines
+
+    for line in missing_source_lines(sections, source_text)[:5]:
+        d.reasons.append(f"missing_source_line: {line!r}")
     d.source = check_source_act(name, year, source_text)
     if d.source.status == "mismatch":
         d.reasons.append("source_act_mismatch: " + d.source.detail)

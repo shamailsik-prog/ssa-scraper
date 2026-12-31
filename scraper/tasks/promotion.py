@@ -2677,6 +2677,11 @@ async def promote_statute_staging(
     guard_source_text = st.raw_text or "\n".join(
         str(x.get("section_text") or "") for x in parseable_sections if isinstance(x, dict)
     )
+    # L1: a bundled PDF holds several Acts. The guards must read the Act that was
+    # selected for this statute, not the unsplit document, or another Act's text
+    # looks like part of this one.
+    if st.raw_text:
+        guard_source_text = _selected_act_source_text(st.raw_text, name, st.source_url)
     source_text_absent = not (st.raw_text or "").strip()
     guard_decision = evaluate_promotion_guards(
         name=name,
@@ -3156,6 +3161,24 @@ async def _resolve_statute_hold(
         st.quarantine_reason = None
     await db.flush()
     return res
+
+
+
+def _selected_act_source_text(raw_text: str, name: Optional[str], source_url: Optional[str]) -> str:
+    """The part of a bundled source that belongs to the named Act.
+
+    Returns the raw text unchanged when the document holds one Act or the target
+    Act cannot be identified, so a single-Act source is never cut.
+    """
+    try:
+        from scraper.statute_quality.bundled_act_guard import select_bundled_act
+
+        selected, count = select_bundled_act(raw_text, target_name=name or "", source_url=source_url or "")
+    except Exception:
+        return raw_text
+    if count > 1 and selected:
+        return selected
+    return raw_text
 
 
 async def resolve_quarantine(db: AsyncSession, item: QuarantineQueue, *, reviewer: str, resolution: str, notes: Optional[str] = None, corrected: Optional[Dict[str, Any]] = None, override_guards: bool = False) -> str:
