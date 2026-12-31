@@ -3198,14 +3198,16 @@ async def _run_search_harvest_locked(
         await reset_expired_pause(db)
         shared_cfg = await _source_config_fresh(db)
         pause_until = case_file_pause_active(shared_cfg)
-        reopen_state = shared_cfg.get(REOPEN_THROTTLE_KEY)
-        if not pause_until and isinstance(reopen_state, dict) and reopen_state.get("enabled") and reopen_state.get("stopped"):
+        from scraper.pls_account_limit import force_stopped
+
+        manual = force_stopped(shared_cfg)
+        if manual:
             await db.commit()
             return {
                 "skipped": True,
                 "paused": True,
                 "slot": chosen,
-                "reason": "PLS reopen stopped on the first throttle; review before restarting",
+                "reason": f"PLS force-stopped: {manual}",
             }
         if pause_until:
             await db.commit()

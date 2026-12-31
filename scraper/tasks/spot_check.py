@@ -144,7 +144,13 @@ async def _check_judgments_on_browser(db, pipeline, browser, slot, rows) -> List
         label = j.canonical_citation
         try:
             await pipeline._charge_page()
-            page = await browser.goto(j.source_url, capture_case_description_modal=bool(re.search(r"ReferenceCaseLawSearch", j.source_url or "", flags=re.IGNORECASE)))
+            from scraper.pls_account_limit import bind_db, unbind_db
+
+            bound = bind_db(db)
+            try:
+                page = await browser.goto(j.source_url, capture_case_description_modal=bool(re.search(r"ReferenceCaseLawSearch", j.source_url or "", flags=re.IGNORECASE)))
+            finally:
+                unbind_db(bound)
             await pipeline.manager.touch(slot.slot_number)
             raise_for_verdict(page)
         except PacingBudgetExceeded as exc:

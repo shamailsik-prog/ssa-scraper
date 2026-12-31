@@ -1327,6 +1327,10 @@ class PlaywrightBrowser:
         }
         if referer:
             goto_kwargs["referer"] = referer
+        if "pakistanlawsite" in str(self.base_url or "").lower() or "pakistanlawsite" in str(url or "").lower():
+            from scraper.pls_account_limit import before_pls_request
+
+            await before_pls_request("goto")
         resp = await self._wrap(self._page.goto(url, **goto_kwargs))
         try:
             self._assert_url_policy(self._page.url)
@@ -1405,6 +1409,12 @@ class PlaywrightBrowser:
             elif metadata.get("case_description_selector_found"):
                 metadata["case_file_reason"] = "no_getcasefile_response"
         status = resp.status if resp else 200
+        if status in (429, 503) and ("pakistanlawsite" in str(self.base_url or "").lower() or "pakistanlawsite" in str(url or "").lower()):
+            from scraper.pls_account_limit import record_account_throttle
+            from scraper.pls_case_file_guard import parse_retry_after, retry_after_header
+
+            retry = parse_retry_after(retry_after_header(resp.headers) if resp is not None else None)
+            await record_account_throttle(f"HTTP {status}", retry)
         ctype = (resp.headers.get("content-type", "") if resp else "")
         requested_url = url
         if resp is not None and status in (429, 503):
@@ -1427,7 +1437,15 @@ class PlaywrightBrowser:
         result_url = requested_url if rewrite_login_check else final_url
         if rewrite_login_check:
             metadata["url_rewritten_from_login_check"] = True
-        return PageResult(url=result_url, html=html_text, status=status, content_type=ctype, metadata=metadata)
+        page = PageResult(url=result_url, html=html_text, status=status, content_type=ctype, metadata=metadata)
+        if "pakistanlawsite" in str(self.base_url or "").lower():
+            from scraper.pls_case_file_guard import page_retry_after, page_throttle_reason
+            from scraper.pls_account_limit import record_account_throttle
+
+            reason = page_throttle_reason(page)
+            if reason and status not in (429, 503):
+                await record_account_throttle(reason, page_retry_after(page))
+        return page
 
     async def _wait_for_post_submit_navigation(self, trigger) -> None:
         from playwright.async_api import TimeoutError as PWTimeoutError
@@ -1546,6 +1564,10 @@ class PlaywrightBrowser:
             except Exception:
                 pass
 
+        if "pakistanlawsite" in str(self.base_url or "").lower():
+            from scraper.pls_account_limit import before_pls_request
+
+            await before_pls_request("submit_search")
         if self._page is not None and hasattr(self._page, "on"):
             try:
                 self._page.on("response", _note_status)
@@ -1646,6 +1668,10 @@ class PlaywrightBrowser:
             raise BrowserDisconnected(str(exc)) from exc
         except URLPolicyError as exc:
             raise ExplicitBlock("url_policy", str(exc)) from exc
+        if "pakistanlawsite" in str(self.base_url or "").lower() or "pakistanlawsite" in str(url or "").lower():
+            from scraper.pls_account_limit import before_pls_request
+
+            await before_pls_request("download")
         resp = await self._wrap(self._context.request.get(url))
         try:
             self._assert_url_policy(resp.url)
@@ -1653,6 +1679,11 @@ class PlaywrightBrowser:
             raise BrowserDisconnected(str(exc)) from exc
         except URLPolicyError as exc:
             raise ExplicitBlock("url_policy", str(exc)) from exc
+        if resp.status in (429, 503) and ("pakistanlawsite" in str(self.base_url or "").lower() or "pakistanlawsite" in str(url or "").lower()):
+            from scraper.pls_account_limit import record_account_throttle
+            from scraper.pls_case_file_guard import parse_retry_after, retry_after_header
+
+            await record_account_throttle(f"HTTP {resp.status}", parse_retry_after(retry_after_header(resp.headers)))
         if resp.status >= 400:
             if resp.status >= 500:
                 raise BrowserDisconnected(f"download HTTP {resp.status}")
