@@ -12,12 +12,17 @@ Context: PostgreSQL 16 + pgvector, FastAPI, Celery, httpx, BeautifulSoup,
 """
 
 import re
+from contextvars import ContextVar
 import logging
 from typing import List, Dict, Match, Optional, Sequence, Tuple
 from urllib.parse import urlparse, unquote
 from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
+
+_COMMA_SPLIT_CONTEXT: ContextVar = ContextVar("comma_split_context", default=None)
+_COMMA_REPAIR_ACTIVE: ContextVar = ContextVar("comma_repair_active", default=False)
+_COMMA_MARK = chr(0xE000)
 
 # ---------------------------------------------------------------------------
 # Known Pakistani Statutes - canonical mapping
@@ -2196,6 +2201,13 @@ _AMENDING_CLAUSE_COMMA_RE = re.compile(
 
 def _repair_amending_clause_comma_headings(text: str) -> str:
     """Turn ``2, In the said Ordinance`` into the period heading the splitter accepts."""
+    if _COMMA_SPLIT_CONTEXT.get() and not _COMMA_REPAIR_ACTIVE.get():
+        active = _COMMA_REPAIR_ACTIVE.set(True)
+        try:
+            return _legacy_comma_repair(text, _repair_amending_clause_comma_headings)
+        finally:
+            _COMMA_REPAIR_ACTIVE.reset(active)
+
     return _AMENDING_CLAUSE_COMMA_RE.sub(r"\g<indent>\g<n>. ", text)
 
 
@@ -2518,6 +2530,13 @@ def _repair_ocr_comma_section_headings(text: str) -> str:
     section 2 as ``3,`` and then prints ``3,`` again; the jump of two is that
     misread. A wider gap keeps the printed number. ``12, Penalties.—`` stays 12.
     """
+    if _COMMA_SPLIT_CONTEXT.get() and not _COMMA_REPAIR_ACTIVE.get():
+        active = _COMMA_REPAIR_ACTIVE.set(True)
+        try:
+            return _legacy_comma_repair(text, _repair_ocr_comma_section_headings)
+        finally:
+            _COMMA_REPAIR_ACTIVE.reset(active)
+
     events: List[Tuple[str, int, Match[str]]] = []
     for match in _OCR_COMMA_HEADING_RE.finditer(text):
         events.append(("comma", match.start(), match))
@@ -2913,7 +2932,76 @@ def _with_schedule_section(
     return stored
 
 
+
+_COMMA_LINE = re.compile(r"[ \t]*[“”\"'‘’]?[ \t]*[1-9]\d{0,2}(?:[-–][A-Z]{1,2})?[ \t]*,")
+
+
+def _legacy_comma_repair(text: str, repair):
+    """Keep older comma repairs from splitting excluded numbered entries."""
+    excluded = _COMMA_SPLIT_CONTEXT.get()
+    if not excluded or not text or "," not in text:
+        return repair(text)
+    if _COMMA_MARK in text:
+        return repair(text)
+    lines = text.split("\n")
+    masked = False
+    for i, line in enumerate(lines):
+        if " ".join(line.split()) in excluded:
+            pos = line.find(",")
+            if pos >= 0:
+                lines[i] = line[:pos] + _COMMA_MARK + line[pos + 1:]
+                masked = True
+    if not masked:
+        return repair(text)
+    return repair("\n".join(lines)).replace(_COMMA_MARK, ",")
+
+
 def split_into_sections(text: str, statute_name: Optional[str] = None) -> List[Dict[str, str]]:
+    """Split a statute, also recognising its own headings printed with a comma."""
+    if not isinstance(text, str) or not text or "," not in text or _is_html(text):
+        return _split_into_sections_without_comma_repair(text, statute_name)
+    from scraper.statute_quality.section_sequence import comma_heading_lines, excluded_comma_lines, rewrite_comma_headings
+
+    normalized = text.replace("\f", "\n").replace("\r", "\n").replace("\xa0", " ")
+    accepted = comma_heading_lines(text)
+    excluded = set()
+    accepted_texts = set()
+    lines = normalized.split("\n")
+    for i in excluded_comma_lines(text):
+        if _COMMA_LINE.match(lines[i]):
+            excluded.add(" ".join(lines[i].split()))
+    for i in accepted:
+        accepted_texts.add(" ".join(lines[i].split()))
+    excluded -= accepted_texts
+    rewritten, changed = rewrite_comma_headings(text)
+    token = _COMMA_SPLIT_CONTEXT.set(excluded)
+    try:
+        sections = _split_into_sections_without_comma_repair(rewritten, statute_name)
+    finally:
+        _COMMA_SPLIT_CONTEXT.reset(token)
+
+    # Preserve the punctuation printed in the source.
+    if changed:
+        new_lines = rewritten.split("\n")
+        originals = [
+            (" ".join(new_lines[i].split()), " ".join(lines[i].split()))
+            for i in sorted(accepted)
+        ]
+        for section in sections:
+            parts = (section.get("section_text") or "").split("\n")
+            for j, line in enumerate(parts):
+                key = " ".join(line.split())
+                for replacement, original in originals:
+                    if key == replacement or (key.startswith(replacement + " ")):
+                        pos = line.find(".")
+                        if pos >= 0:
+                            parts[j] = line[:pos] + "," + line[pos + 1:]
+                        break
+            section["section_text"] = "\n".join(parts)
+    return sections
+
+
+def _split_into_sections_without_comma_repair(text: str, statute_name: Optional[str] = None) -> List[Dict[str, str]]:
     """Split a statute, preferring an amendment Act's own clauses when the
     ordinary heading scan collapsed or numbered the principal's sections.
 

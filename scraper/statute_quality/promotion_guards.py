@@ -1262,6 +1262,9 @@ def evaluate_promotion_guards(
     from scraper.statute_quality.final_section_guard import final_section_problems
 
     d.reasons.extend(final_section_problems(sections, source_text))
+    from scraper.statute_quality.section_sequence import separate_section_problems
+
+    d.reasons.extend(separate_section_problems(sections, source_text))
     from scraper.statute_quality.bundled_act_guard import bundled_act_problems
 
     d.reasons.extend(bundled_act_problems(name, sections, source_text))
