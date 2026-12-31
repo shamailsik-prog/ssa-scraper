@@ -419,6 +419,19 @@ def preceding_act_problems(name: Optional[str], sections: Sequence[Any]) -> list
     rows = [s for s in (sections or []) if isinstance(s, dict)]
     if len(rows) < 3:
         return []
+    # The stored Act already begins at its own section 1. OCR errors in the
+    # short-title clause must not turn a later amendment or quotation into the
+    # opening of another Act.
+    first = rows[0]
+    if _section_label(first).strip() in {"1", "1."}:
+        opening = _section_body(first)
+        opening_title = str(first.get("section_title") or "")
+        if re.search(
+            r"(?i)\bshort\s*t[il1][tl]?\w*|\b(?:title|title\s+and\s+extent|commencement)\b|"
+            r"\bthis\s+(?:act|ordinance|order|regulation|code)\b.{0,30}\b(?:called|catled|cited)\b",
+            opening[:500] + "\n" + opening_title,
+        ):
+            return []
     # The target Act's own opening is at the start: a preamble row, or section 1 with
     # its short-title clause, before any other numbered section.
     for i, s in enumerate(rows):
@@ -447,11 +460,13 @@ def preceding_act_problems(name: Optional[str], sections: Sequence[Any]) -> list
 # schedule's numbered items. Balochistan Employment of Children Act 2021 was stored
 # this way.
 _SCHEDULE_HEADING_LINE_RE = re.compile(
-    r"(?im)^[ \t]*(?:the\s+)?(?:(?:first|second|third|fourth|fifth)\s+)?schedule\b[^\n]{0,40}$"
+    r"(?m)^[ \t]*(?:THE[ \t]+)?(?:(?:FIRST|SECOND|THIRD|FOURTH|FIFTH|SIXTH|SEVENTH|EIGHTH|NINTH|TENTH)[ \t]+)?"
+    r"SCHEDULES?(?:[ \t]*[-–:]?[ \t]*(?:[IVX]+|[A-Z]|\d{1,2}))?[ \t]*[.:]?[ \t]*$"
 )
 
 
 def schedule_as_sections_problems(sections: Sequence[Any]) -> list[str]:
+    """A standalone schedule heading followed by numbered items, not continuing sections."""
     from scraper.statute_quality.promotion_guards import (
         _is_schedule_label,
         _section_body,
@@ -465,9 +480,33 @@ def schedule_as_sections_problems(sections: Sequence[Any]) -> list[str]:
             continue
         if not _SCHEDULE_HEADING_LINE_RE.search(_section_body(s)):
             continue
-        later = [r for r in rows[i + 1:] if not _is_schedule_label(_section_label(r))]
-        items = [r for r in later if re.match(r"^\d{1,3}\s*[A-Z]?$", _section_label(r).strip(), re.IGNORECASE)]
-        if len(items) >= 3:
+        later = []
+        for r in rows[i + 1:]:
+            if _is_schedule_label(_section_label(r)):
+                break
+            later.append(r)
+        items = [
+            r for r in later
+            if re.fullmatch(r"\d{1,3}\s*[A-Z]?", _section_label(r).strip(), re.IGNORECASE)
+        ]
+        if len(items) < 3:
+            continue
+        first = re.match(r"\d+", _section_label(items[0]).strip())
+        current = re.match(r"\d+", label.strip())
+        restarted = bool(first and current and int(first.group()) <= int(current.group()))
+        sample = items[:8]
+        item_like = 0
+        for r in sample:
+            body = " ".join(_section_body(r).split())
+            statutory = bool(re.search(
+                r"^(?:\d{1,3}[A-Z]?\s*[.,]\s*)?[A-Z][A-Za-z ,'()-]{2,90}[.:]\s*[-–—]+",
+                body[:180],
+            ))
+            if not statutory and (
+                body.rstrip().endswith((";", "; and", "and", ",", ".")) or len(body) < 300
+            ):
+                item_like += 1
+        if restarted or item_like >= max(3, int(len(sample) * 0.75)):
             return [
                 f"schedule_as_sections: section {label!r} contains the schedule heading and "
                 f"{len(items)} schedule items are stored after it as sections"

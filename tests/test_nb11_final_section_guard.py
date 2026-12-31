@@ -53,7 +53,7 @@ def test_restored_final_section_passes(key):
     )
 
 
-def test_contents_table_detects_final_section_missing_from_source_body():
+def test_contents_table_alone_does_not_hold():
     case = copy.deepcopy(CASES["ajk_2017"])
     body = case["source_text"]
     # Keep the arrangement table complete while removing the final body section.
@@ -69,7 +69,11 @@ def test_contents_table_detects_final_section_missing_from_source_body():
         + body[body.find("1. Short title"):pos]
     )
     problems = final_section_problems(case["before"], source)
-    assert problems == [
+    assert problems == []
+    # The difference remains available as a diagnostic.
+    from scraper.statute_quality.final_section_guard import final_section_differences
+
+    assert final_section_differences(case["before"], source) == [
         "final_section_mismatch: last stored section 3; "
         "last section in arrangement of sections 4"
     ]

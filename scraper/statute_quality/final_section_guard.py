@@ -1,4 +1,4 @@
-"""Hold a statute whose final section differs from the final section of its source.
+"""Hold a statute whose final operative section is missing from storage.
 
 Removing the last section leaves no gap in the numbering. The AJK amendment Act 34 of 2017 lost its
 final section 4, and the Sindh Private Security Act 2026 lost section 26. Compare the
@@ -337,7 +337,7 @@ def stored_final_section(sections: Sequence[Any]) -> Optional[str]:
     return _fmt(last) if last is not None else None
 
 
-def final_section_problems(sections: Sequence[Any], source_text: Optional[str]) -> list[str]:
+def final_section_differences(sections: Sequence[Any], source_text: Optional[str]) -> list[str]:
     if not source_text or not sections:
         return []
     stored = stored_final_section(sections)
@@ -403,3 +403,369 @@ def final_section_problems(sections: Sequence[Any], source_text: Optional[str]) 
             f"final_section_mismatch: last stored section {stored}; last section in {label} {expected}"
         )
     return problems
+
+
+_FINAL_BOUNDARY = re.compile(
+    r"(?i)^\s*(?:\d{1,2}\s*\[\s*)?(?:"
+    r"(?:the\s+)?(?:(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+)?"
+    r"(?:schedules?|annexures?|annex|appendix|appendices|forms?|table)"
+    r"(?:\s*[-–:]?\s*(?:[\"“']?[A-Z0-9]{1,4}[\"”']?))?"
+    r")\s*(?:$|[.:\]—–-]\s*$|[(\[])"
+)
+_NEXT_ACT = re.compile(
+    r"(?i)\b(?:hereby\s+enacted|enacted\s+as\s+follows|pleased\s+to\s+make\s+and\s+promulgate)\b"
+    r"|^\s*(?:act|ordinance)\s+no\.?\s+[ivxlcdm\d]+\s+of\s+\d{4}\s*$"
+)
+_INACTIVE = re.compile(
+    r"(?i)^\s*(?:\d{0,3}\s*\[\s*)*(?:"
+    r"[\[\]()*_\s.\-–—]*$"
+    r"|(?:\[[^\]]{0,100}\]\s*)?(?:repealed|omitted|deleted|rep\.|omitted\s+by|repealed\s+by)\b"
+    r")"
+)
+
+
+def _sequence_final_section_problems(sections: Sequence[Any], source_text: Optional[str]) -> list[str]:
+    """Hold only for a clear operative final heading of this Act that is not stored."""
+    if not source_text or not sections:
+        return []
+    from scraper.statute_quality.section_sequence import source_section_headings, _canonical
+
+    stored = stored_final_section(sections)
+    if stored is None:
+        return []
+    stored_key = _parse_label(stored)
+    headings = source_section_headings(source_text)
+    if stored_key is None or len(headings) < 2:
+        return []
+    first, previous, last = headings[0], headings[-2], headings[-1]
+    if last.get("synthetic") or previous.get("synthetic"):
+        return []
+    # The sequence must begin with this Act's own short-title provision.
+    if first["number"] != "1" or not re.search(
+        r"(?i)\b(?:may|shall)\s+be\s+(?:called|cited)\b|\bshort\s+title\b", first["window"]
+    ):
+        return []
+    expected = _parse_label(last["number"].replace("-", ""))
+    prev_key = _parse_label(previous["number"].replace("-", ""))
+    if expected is None or prev_key is None or expected <= stored_key:
+        return []
+
+    lines = source_text.replace("\f", "\n").replace("\r", "\n").replace("\xa0", " ").split("\n")
+    index = last["line"]
+    prev_index = previous["line"]
+    if index >= len(lines) or lines[index].strip() != last["text"].strip():
+        found = next(
+            (i for i in range(max(0, index - 2), min(len(lines), index + 3))
+             if lines[i].strip() == last["text"].strip()),
+            None,
+        )
+        if found is None:
+            return []
+        index = found
+
+    # Any intervening schedule, form, distribution block or new Act means the
+    # later numbering is not a clear continuation of this Act.
+    for raw in lines[prev_index + 1:index]:
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        boundary = _FINAL_BOUNDARY.match(line)
+        if boundary and len(line) <= 100 and line.lstrip("0123456789[ ")[:1].isupper():
+            return []
+        if _END.match(line) or _NEXT_ACT.search(line):
+            return []
+
+    text = " ".join(last["text"].split())
+    if re.match(r"""^[\s]*[“”"'‘’]""", text):
+        return []
+    m = re.match(
+        r"^(?:(?:\*|\d{1,2})\s*\[\s*[“\"]?(?=\d)|\[(?=\d))?"
+        r"[1-9]\d{0,2}(?:[-–][A-Z]{1,2})?\s*[.,]\s*(.*)$",
+        text,
+    )
+    if not m:
+        return []
+    rest = m.group(1).strip()
+    if _INACTIVE.match(rest):
+        return []
+    if re.match(r"[“\"‘]", rest) and re.match(r"[“\"‘]\s*\d", rest):
+        return []
+    collected = [rest]
+    for raw in lines[index + 1:index + 8]:
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        if _FINAL_BOUNDARY.match(line) or _END.match(line) or re.match(r"(?i)^sd\s*/-", line):
+            break
+        collected.append(line)
+        if len(collected) >= 4:
+            break
+    content = " ".join(collected)
+    content = re.sub(r"(?<=[A-Za-z])\d{1,3}(?=\W|$)", "", content)
+    words = re.findall(r"[a-z]+", content.lower())
+    if len(words) < 8:
+        return []
+    if not re.search(
+        r"(?i)\b(?:shall|may|is\s+hereby|are\s+hereby|means|hereby\s+repealed|"
+        r"shall\s+stand|the\s+following|is\s+substituted|are\s+substituted)\b",
+        content,
+    ):
+        return []
+    if re.search(
+        r"(?i)\b(?:subs?|ins|rep)\.\s+by\b|\bibid\b|\bsee\s+gazette\b",
+        rest,
+    ):
+        return []
+    # A heading needs a title separated from its text, a first subsection, or an
+    # operative opening. Bare numbered items are not sufficient.
+    titled = bool(re.search(
+        r"^(?:\(?1\)?\s*[).]?\s*)?[A-Z(“\"][^|]{0,180}?"
+        r"(?:[.:]\s*[-–—]+|_{2,}|—|–|--|:\s*|\.\s*(?=(?:\d{0,2}\[)?\(?[A-Z1]))",
+        content[:240],
+    ))
+    direct = bool(re.match(
+        r"^(?:\(?1\)\s*)?(?:The|This|Notwithstanding|No|Every|Whoever|Any|In|"
+        r"Government|If|All|Nothing|Where|When|Subject)\b",
+        rest,
+    )) or rest.startswith("(1)")
+    if not (titled or direct):
+        return []
+    if "|" in text or re.search(r"\.{4,}\s*\d+\s*$", text):
+        return []
+
+    # Confirm that storage contains the preceding section of the same sequence,
+    # either immediately or through omitted/repealed intervening sections.
+    stored_numbers: set[str] = set()
+    stored_parts: list[str] = []
+    for s in sections:
+        if not isinstance(s, dict):
+            continue
+        label = _canonical(s.get("section_number"))
+        if label:
+            stored_numbers.add(label.replace("-", ""))
+        rng = re.fullmatch(r"(\d{1,3})\s*[-–]\s*(\d{1,3})", str(s.get("section_number") or ""))
+        if rng and 0 < int(rng.group(2)) - int(rng.group(1)) < 100:
+            stored_numbers.update(str(n) for n in range(int(rng.group(1)), int(rng.group(2)) + 1))
+        stored_parts.append(
+            str(s.get("section_title") or "") + "\n" + str(s.get("section_text") or "")
+        )
+    expected_label = _fmt(expected)
+    if expected_label in stored_numbers:
+        return []
+    if _fmt(prev_key) not in stored_numbers and _fmt(prev_key) != stored:
+        # The stored ending must still be part of the source sequence.
+        if stored not in {h["number"].replace("-", "") for h in headings}:
+            return []
+
+    joined = " ".join(re.findall(r"[a-z]+", "\n".join(stored_parts).lower()))
+    compact = joined.replace(" ", "")
+    probe = words[: min(12, len(words))]
+    # The final section may have been stored inside the preceding section or
+    # under another label. Compare its content everywhere in storage.
+    grams = [tuple(words[i:i + 4]) for i in range(max(1, len(words) - 3))]
+    sw = joined.split()
+    stored4 = {tuple(sw[i:i + 4]) for i in range(len(sw) - 3)}
+    if grams and sum(g in stored4 for g in grams) / len(grams) >= 0.25:
+        return []
+    if "".join(probe) and "".join(probe) in compact:
+        return []
+    number_pattern = re.compile(
+        r"(?m)^\s*" + str(expected[0])
+        + (r"\s*[-–]?\s*" + re.escape(expected[1]) if expected[1] else "")
+        + r"\s*[.,]\s+\S"
+    )
+    for s in sections:
+        if isinstance(s, dict):
+            body = str(s.get("section_text") or "")
+            for hit in number_pattern.finditer(body):
+                tail = re.findall(r"[a-z]+", body[hit.end():hit.end() + 200].lower())
+                if tail[:2] == words[:2]:
+                    return []
+    return [
+        f"final_section_mismatch: last stored section {stored}; "
+        f"last section in source text {expected_label}"
+    ]
+
+
+_LOCAL_HEAD = re.compile(
+    r"^\s*(?:(?:\d{1,2}|\*)\s*\[\s*(?=\d)|\[(?=\d))?"
+    r"([1-9]\d{0,2})(?:[-–]([A-Z]{1,2}))?\s*[.,]\s*(?=[A-Z(\[])(.*)$"
+)
+_LOCAL_STOP = re.compile(
+    r"(?im)^\s*(?:"
+    r"\d{0,2}\s*\[\s*(?:THE\s+)?(?:(?:FIRST|SECOND|THIRD|FOURTH|FIFTH)\s+)?(?:SCHEDULE|ANNEXURE|ANNEX|APPENDIX)|"
+    r"(?:THE\s+)?(?:(?:FIRST|SECOND|THIRD|FOURTH|FIFTH|SIXTH|SEVENTH|EIGHTH|NINTH|TENTH)\s+)?"
+    r"(?:SCHEDULES?|ANNEXURES?|ANNEX|APPENDIX|FORM|TABLE)(?:\b.*)?$|"
+    r"(?:Schedule|Annexure|Annex|Appendix|Form)(?:\s*[-–:]?\s*[A-Z0-9]{1,4})?\s*$|"
+    r"Sd\s*/-|STATEMENT\s+OF\s+OBJECTS|"
+    r"(?:The\s+)?System\s+Analyst\b"
+    r")"
+)
+
+
+def _tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z]+", (text or "").lower())
+
+
+def _local_final_section_problems(sections: Sequence[Any], source_text: str) -> list[str]:
+    """Continue from the source heading matching the last stored section.
+
+    The full-document reader can stop early on older or scanned Acts. Anchor on
+    the stored ending and accept only consecutive titled operative headings.
+    """
+    from scraper.statute_quality.section_sequence import _canonical, _region, _DIST, _footnote_line
+
+    stored = stored_final_section(sections)
+    stored_key = _parse_label(stored)
+    if stored_key is None:
+        return []
+    dicts = [s for s in sections if isinstance(s, dict)]
+    anchor_sections = [s for s in dicts if _parse_label(_canonical(s.get("section_number")).replace("-", "")) == stored_key]
+    if not anchor_sections:
+        return []
+    anchor = anchor_sections[-1]
+    anchor_words = set(_tokens(str(anchor.get("section_title") or "") + " " + str(anchor.get("section_text") or ""))[:80])
+    all_words = _tokens("\n".join(
+        str(s.get("section_title") or "") + "\n" + str(s.get("section_text") or "") for s in dicts
+    ))
+    all4 = {tuple(all_words[i:i + 4]) for i in range(len(all_words) - 3)}
+    compact = "".join(all_words)
+    _, body = _split_contents(source_text.replace("\f", "\n").replace("\r", "\n").replace("\xa0", " "))
+    lines = body.split("\n")
+
+    def parse(line: str):
+        m = _LOCAL_HEAD.match(line)
+        if not m:
+            return None
+        k = _parse_label(m.group(1) + (m.group(2) or ""))
+        if k is None:
+            return None
+        rest = m.group(3)
+        # Number followed by a comma and a thousands separator is an amount.
+        if re.match(r"^\s*\d+,\d", line):
+            return None
+        return k, rest
+
+    anchors: list[int] = []
+    for i, line in enumerate(lines):
+        h = parse(line)
+        if not h or h[0] != stored_key:
+            continue
+        window = " ".join(" ".join(l.split()) for l in lines[i:i + 3] if l.strip())
+        ws = _tokens(window)[:12]
+        if len(ws) < 8:
+            continue
+        if sum(w in anchor_words for w in ws) / len(ws) >= 0.75:
+            anchors.append(i)
+    if not anchors:
+        return []
+
+    start = anchors[-1]
+    current = stored_key
+    candidates: list[tuple[tuple[int, str], str]] = []
+    for i in range(start + 1, len(lines)):
+        raw = lines[i]
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        if _END.match(line) or _DIST.match(line) or _NEXT_ACT.search(line):
+            break
+        if _LOCAL_STOP.match(line):
+            break
+        region = _region(line)
+        if region:
+            break
+        if re.match(r"(?i)^(?:\d+\s*)?(?:system\s+analyst|section\s+officer\s*\(legis)", line):
+            break
+        if re.search(r"(?i)\b(?:may|shall)\s+be\s+(?:called|cited)\b", line) and re.match(r"1\s*[.,]", line):
+            break
+        # An unclosed quotation may contain sections inserted into another Act.
+        h = parse(line)
+        if not h:
+            continue
+        key, rest = h
+        if key == current:
+            continue
+        consecutive = (
+            (key[0] == current[0] + 1 and key[1] in ("", "A"))
+            or (key[0] == current[0] and key[1] > current[1])
+        )
+        if not consecutive:
+            # A short-title restart or a different numbering sequence ends the Act.
+            if re.search(r"(?i)\bshort\s+title\b|\b(?:may|shall)\s+be\s+called\b", rest):
+                break
+            continue
+        if re.search(r"\S\s{8,}\S", raw.strip()) and re.search(r"(?i)\bRs\.?|\bS\.\s*No", raw):
+            break
+        if "|" in line or _footnote_line(rest):
+            break
+        if _INACTIVE.match(rest) or re.search(
+            r"(?i)\b(?:omitted|repealed|rep\.)\s*by\b|^\s*\d*\s*\[\s*(?:omitted|repealed|\*)",
+            rest,
+        ):
+            current = key
+            continue
+        following = [rest]
+        for later in lines[i + 1:i + 6]:
+            t = " ".join(later.split())
+            if not t:
+                continue
+            if parse(t) or _LOCAL_STOP.match(t) or _region(t) or _END.match(t) or _DIST.match(t):
+                break
+            following.append(t)
+            if len(following) >= 3:
+                break
+        content = " ".join(following)
+        # Require a distinct section title followed by operative prose.
+        title = re.match(
+            r"^[A-Z][A-Za-z0-9 ,.'’()&/\[\]]{1,120}?"
+            r"(?:[.,:]\s*[-–—―⸻_]+|[-–—―⸻]{1,3}|:\s*[-–—]*|\.\s*(?=\(1\)))",
+            content[:180],
+        )
+        if not title:
+            break
+        if not re.search(
+            r"(?i)\b(?:shall|may|is\s+hereby|are\s+hereby|hereby\s+repealed|means|"
+            r"is\s+substituted|are\s+substituted|stands?\s+repealed)\b",
+            content,
+        ):
+            break
+        if re.search(r"(?i)\b(?:ibid|subs\.\s+by|ins\.\s+by|footnote)\b", content):
+            break
+        words = _tokens(content)
+        if len(words) < 8:
+            break
+        current = key
+        candidates.append((key, content))
+
+    for key, content in reversed(candidates):
+        words = _tokens(content)
+        grams = [tuple(words[i:i + 4]) for i in range(len(words) - 3)]
+        if grams and sum(g in all4 for g in grams) / len(grams) >= 0.25:
+            continue
+        if "".join(words[:8]) in compact:
+            continue
+        # The body after the title may be stored without the heading.
+        body_start = min(len(words) - 1, 3)
+        tail = words[body_start:]
+        present_words = sum(w in set(all_words) for w in tail) / max(1, len(tail))
+        if present_words >= 0.95:
+            stored3 = {tuple(all_words[j:j + 3]) for j in range(len(all_words) - 2)}
+            tri = [tuple(tail[j:j + 3]) for j in range(len(tail) - 2)]
+            if tri and sum(g in stored3 for g in tri) / len(tri) >= 0.5:
+                continue
+        return [
+            f"final_section_mismatch: last stored section {stored}; "
+            f"last section in source text {_fmt(key)}"
+        ]
+    return []
+
+
+def final_section_problems(sections: Sequence[Any], source_text: Optional[str]) -> list[str]:
+    """Hold only for a clear operative final heading of this Act that is not stored."""
+    if not source_text or not sections:
+        return []
+    found = _sequence_final_section_problems(sections, source_text)
+    if found:
+        return found
+    return _local_final_section_problems(sections, source_text)
