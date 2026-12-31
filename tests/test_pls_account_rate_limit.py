@@ -144,6 +144,8 @@ def test_every_pls_browser_load_goes_through_the_account_limiter():
     assert "before_pls_request" in browser[download:download + 900]
     submit = browser.index("    async def submit_search(self, search_map: Dict[str, Any], values: Dict[str, str], **kwargs: Any) -> PageResult:\n        from scraper.search_form_roles")
     assert "before_pls_request" in browser[submit:submit + 1600]
+    click = browser.index("    async def activate_citation_search_from_dashboard(")
+    assert "before_pls_request" in browser[click:click + 900]
     login = (root / "scraper/auth/browser_login.py").read_text()
     assert "auto-recovery" in login and "before_pls_request" in login
     pipeline = (root / "scraper/tasks/pakistanlawsite.py").read_text()
@@ -163,3 +165,84 @@ async def test_direct_browser_request_is_blocked_during_pause(db, monkeypatch):
     await db.commit()
     with pytest.raises(CaseFilePaused):
         await account.before_pls_request("spot")
+
+
+class _FakePage:
+    def __init__(self):
+        self.calls = []
+        self.url = "https://www.pakistanlawsite.com/Login/Check"
+
+    async def goto(self, url, **kwargs):
+        self.calls.append(("goto", url))
+        raise AssertionError("PLS page loaded")
+
+    def locator(self, selector):
+        self.calls.append(("locator", selector))
+        raise AssertionError("PLS dashboard click reached the page")
+
+
+class _FakeContext:
+    def __init__(self, page):
+        self.page = page
+
+    class _Req:
+        def __init__(self, page):
+            self.page = page
+
+        async def get(self, url):
+            self.page.calls.append(("download", url))
+            raise AssertionError("PLS download loaded")
+
+    @property
+    def request(self):
+        return self._Req(self.page)
+
+
+def _browser():
+    from scraper.auth.session_manager import PlaywrightBrowser
+
+    browser = PlaywrightBrowser({}, 1, base_url="https://www.pakistanlawsite.com")
+    page = _FakePage()
+    browser._page = page
+    browser._context = _FakeContext(page)
+    browser._assert_url_policy = lambda url: url
+    return browser, page
+
+
+@pytest.mark.asyncio
+async def test_no_pls_browser_path_loads_during_pause(db):
+    now = datetime.now(timezone.utc)
+    await guard.write_config(db, {guard.PAUSE_KEY: (now + timedelta(hours=1)).isoformat()})
+    await db.commit()
+    browser, page = _browser()
+    url = "https://www.pakistanlawsite.com/Login/ReferenceCaseLawSearch?CaseName=1986L3210"
+    for call in (
+        lambda: browser.goto(url),
+        lambda: browser.download("https://www.pakistanlawsite.com/x.pdf"),
+        lambda: browser.submit_search({}, {}),
+        lambda: browser.activate_citation_search_from_dashboard(check_page=type("P", (), {"url": url})(), discovery=[]),
+    ):
+        with pytest.raises(CaseFilePaused):
+            await call()
+    assert page.calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_pls_browser_path_loads_above_hourly_cap(db):
+    now = datetime.now(timezone.utc)
+    fetches = [(now - timedelta(seconds=90 + i)).isoformat() for i in range(60)]
+    await guard.write_config(db, {account.ACCOUNT_KEY: {"fetches": fetches, "batch_count": 1}})
+    await db.commit()
+    browser, page = _browser()
+    url = "https://www.pakistanlawsite.com/Login/Check"
+    for call in (
+        lambda: browser.goto(url),
+        lambda: browser.download("https://www.pakistanlawsite.com/x.pdf"),
+        lambda: browser.submit_search({}, {}),
+        lambda: browser.activate_citation_search_from_dashboard(check_page=type("P", (), {"url": url})(), discovery=[]),
+    ):
+        with pytest.raises(CaseFilePaused):
+            await call()
+    assert page.calls == []
+    blocked = await account.probe_allowed("session_probe")
+    assert blocked and blocked["reason"] in ("account hourly limit", "account spacing")

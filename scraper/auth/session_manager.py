@@ -1287,6 +1287,10 @@ class PlaywrightBrowser:
             'a[href*="GetStatue" i]',
             'a[href*="CitationSearch" i]',
         ]
+        if "pakistanlawsite" in str(self.base_url or "").lower():
+            from scraper.pls_account_limit import before_pls_request
+
+            await before_pls_request("dashboard_click")
         for selector in selectors:
             locator = self._page.locator(selector).first
             try:
