@@ -265,7 +265,7 @@ async def test_confirming_reread_retries_unresolved_linked_row_instead_of_finish
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("preserve_result", ["non_judgment", "empty"])
+@pytest.mark.parametrize("preserve_result", ["non_judgment"])
 async def test_non_judgment_or_empty_detail_closes_gap_without_staging(db, monkeypatch, caplog, preserve_result):
     """CLD|2026 finished seen=102 known=101 gap=1 staged=0 after two detail fetches.
 
@@ -750,3 +750,44 @@ def test_harvest_module_info_reaches_the_celery_task_logger():
         "closed phantom linked gap" in record.getMessage() and "238" in record.getMessage()
         for record in captured
     )
+
+
+@pytest.mark.asyncio
+async def test_empty_detail_does_not_close_gap_and_keeps_cursor(db, monkeypatch, caplog):
+    """An empty case-description body is what a throttled POST /Login/GetCaseFile leaves behind
+    (HTTP 429 on MAIN from 15:19:56 PKT 31 Dec 2026). It is retried: not counted known, cursor kept
+    on that row, query not marked done."""
+    import logging
+
+    caplog.set_level(logging.INFO)
+    rows = [
+        _row("2026 CLD 1", "https://example.test/1"),
+        _row("2026 CLD 2", "https://example.test/2"),
+    ]
+    runner = _runner(
+        monkeypatch,
+        db,
+        {"page1": (rows, None)},
+        known={"2026 CLD 1"},
+        preserve="empty",
+    )
+    q = PlsSearchHarvestQuery(
+        source_name="PakistanLawSite",
+        query_key="search:reporter=CLD|year=2026",
+        query_json={"reporter": "CLD", "year": 2026},
+        status="in_progress",
+        pages_enumerated=1,
+        rows_seen=2,
+        rows_known=1,
+        rows_new=1,
+        gap_size=1,
+        cursor_json={"page": 1, "row_index": 0},
+    )
+    db.add(q)
+    await db.flush()
+
+    await runner.run_query(q, {})
+    assert runner.fetched == ["https://example.test/2"]
+    assert q.status != "done"
+    assert (q.cursor_json or {}).get("row_index") == 1
+    await db.rollback()

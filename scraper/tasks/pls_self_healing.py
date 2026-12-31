@@ -116,7 +116,8 @@ async def evaluate_pls_stall(db, source: ScraperSource, *, now: Optional[datetim
     if watch.get("search_harvest_yield_reason"):
         verdict["search_harvest_yield_reason"] = watch["search_harvest_yield_reason"]
         verdict["search_harvest_yield_at"] = watch.get("search_harvest_yield_at")
-    if verdict.get("stalled"):
+    recent_zero = float(verdict.get("hours_since_last_judgment") or 0) >= 1.0
+    if verdict.get("stalled") or recent_zero:
         try:
             from scraper.pls_grid_health import search_harvest_low_yield_view
 

@@ -936,6 +936,7 @@ def parse_iso(value: Any) -> Optional[datetime]:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 LOW_YIELD_WINDOW_HOURS = 6.0
+LOW_YIELD_RECENT_HOURS = 2.0
 LOW_YIELD_MIN_RUNS = 10
 LOW_YIELD_ZERO_SHARE = 0.8
 
@@ -1048,8 +1049,25 @@ async def search_harvest_low_yield_view(
         )
     ).scalar() or 0
     view["promoted_in_window"] = int(promoted)
-    if int(promoted) > 0:
+    recent_since = now - timedelta(hours=LOW_YIELD_RECENT_HOURS)
+    promoted_recent = (
+        await db.execute(
+            select(_func.count()).select_from(Judgment).where(
+                Judgment.source_name == SOURCE_NAME,
+                Judgment.promoted_at >= recent_since,
+            )
+        )
+    ).scalar() or 0
+    view["promoted_in_window"] = int(promoted)
+    view["promoted_recent"] = int(promoted_recent)
+    view["recent_hours"] = float(LOW_YIELD_RECENT_HOURS)
+    if int(promoted_recent) > 0:
         view["cause"] = "producing"
-    view["staged"] = int(promoted)
+    elif int(promoted) > 0:
+        # Promotions earlier in the 6 h window hid a current zero-yield period.
+        if view.get("cause") in (None, "producing", "too_few_runs", "low_yield_mixed"):
+            view["cause"] = "zero_yield_recent"
+        view["recent_zero_yield"] = True
+    view["staged"] = int(promoted_recent)
     view["window_hours"] = float(window_hours)
     return view

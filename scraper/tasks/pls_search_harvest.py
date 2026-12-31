@@ -24,6 +24,7 @@ from scraper.auth.session_manager import (
     LoginRequired,
     SessionLock,
     SessionLockHeld,
+    merge_source_config,
     release_page_result,
 )
 from scraper.security import ExplicitBlock
@@ -1134,6 +1135,32 @@ def _zero_yield_backoff(empty_passes: int) -> timedelta:
 
 
 SEARCH_THROTTLE_BACKOFF = timedelta(minutes=30)
+EMPTY_BODY_STREAK_KEY = "empty_body_streak"
+EMPTY_BODY_PAUSE_STREAK = 3
+EMPTY_BODY_PAUSE = timedelta(minutes=30)
+
+# The streak and the pause are kept on the source row, shared by both login slots: the GetCaseFile
+# throttle is on the site side, and one-case citation lookups never reach three empties on their own.
+EMPTY_BODY_STREAK_CONFIG_KEY = "pls_empty_body_streak"
+CASE_FILE_PAUSE_UNTIL_KEY = "pls_case_file_pause_until"
+CASE_FILE_PAUSE_REASON_KEY = "pls_case_file_pause_reason"
+
+
+def case_file_pause_active(cfg, *, now=None):
+    """The pause-until time while a GetCaseFile empty-body pause is running, else None."""
+    until = str((cfg or {}).get(CASE_FILE_PAUSE_UNTIL_KEY) or "")
+    if not until:
+        return None
+    now = now or datetime.now(timezone.utc)
+    return until if until > now.isoformat() else None
+
+
+async def _source_config_fresh(db):
+    source = await _source_row(db)
+    cfg = (
+        await db.execute(select(ScraperSource.config_json).where(ScraperSource.id == source.id))
+    ).scalar()
+    return dict(cfg or {})
 _THROTTLE_TEXT_RE = re.compile(
     r"(?i)(?:too many requests|rate limit exceeded|http\s*429|429\s+too many|request(?:s)? (?:was |were )?throttled)"
 )
@@ -1777,6 +1804,7 @@ class SearchHarvestRunner:
         budget = int(getattr(settings, "PLS_SEARCH_HARVEST_TICK_SECONDS", 0) or 0)
         deadline = time.monotonic() + budget if budget > 0 else None
         out_of_time = False
+        empty_body_stop = False
         staged_this_tick = 0
 
         # Judgments already met on an earlier page of this run: the site has served page 1's rows again as page 2,
@@ -2061,6 +2089,73 @@ class SearchHarvestRunner:
                             result=None if result is None else str(result),
                             failure=str(failure) if failure else None,
                         )
+                    if str(result or "").strip().lower().startswith("empty"):
+                        # An empty body is retryable. Keep the cursor on this row so the case is
+                        # fetched again, and after several empty bodies in a row pause both slots.
+                        release_page_result(detail)
+                        meta = getattr(detail, "metadata", None) or {}
+                        reason = str(meta.get("case_file_reason") or "empty_body")[:80]
+                        cfg = await _source_config_fresh(self.db)
+                        streak = max(
+                            int(cursor.get(EMPTY_BODY_STREAK_KEY) or 0),
+                            int(cfg.get(EMPTY_BODY_STREAK_CONFIG_KEY) or 0),
+                        ) + 1
+                        cursor[EMPTY_BODY_STREAK_KEY] = streak
+                        cursor["row_index"] = idx
+                        cursor["empty_body_reason"] = reason
+                        if meta.get("case_file_status") is not None:
+                            cursor["empty_body_case_file_status"] = meta.get("case_file_status")
+                        query_row.cursor_json = dict(cursor)
+                        patch = {EMPTY_BODY_STREAK_CONFIG_KEY: streak}
+                        paused = streak >= EMPTY_BODY_PAUSE_STREAK
+                        if paused:
+                            pause = EMPTY_BODY_PAUSE
+                            retry_after = meta.get("case_file_retry_after")
+                            try:
+                                if retry_after and int(retry_after) > 0:
+                                    pause = max(pause, timedelta(seconds=int(retry_after)))
+                            except (TypeError, ValueError):
+                                pass
+                            until = (datetime.now(timezone.utc) + pause).isoformat()
+                            cursor["harvest_retry_after"] = until
+                            query_row.cursor_json = dict(cursor)
+                            patch[CASE_FILE_PAUSE_UNTIL_KEY] = until
+                            patch[CASE_FILE_PAUSE_REASON_KEY] = (
+                                f"{streak} empty judgment bodies in a row ({reason})"
+                            )[:200]
+                            query_row.status = "pending"
+                            query_row.last_error = (
+                                f"paused: {streak} empty judgment bodies in a row ({reason}); cursor kept on this case"
+                            )[:1000]
+                        await merge_source_config(self.db, await _source_row(self.db), patch)
+                        logger.warning(
+                            "PLS search harvest %s: empty judgment body case_file_status=%s reason=%s streak=%s; cursor kept on row %s",
+                            query_row.query_key,
+                            meta.get("case_file_status"),
+                            reason,
+                            streak,
+                            idx,
+                        )
+                        if paused:
+                            await self.db.commit()
+                            return {
+                                "query_key": query_row.query_key,
+                                "status": query_row.status,
+                                "paused": True,
+                                "empty_body_streak": streak,
+                                "reason": query_row.last_error,
+                                "site_total_results": site_total,
+                                "rows_seen": int(rows_seen),
+                                "staged_this_tick": staged_this_tick,
+                            }
+                        await self.db.commit()
+                        empty_body_stop = True
+                        break
+                    if result in ("staged", "duplicate", "non_judgment", "headnote") or str(result or "").startswith("non_judgment"):
+                        if cursor.get(EMPTY_BODY_STREAK_KEY) or (await _source_config_fresh(self.db)).get(EMPTY_BODY_STREAK_CONFIG_KEY):
+                            await merge_source_config(self.db, await _source_row(self.db), {EMPTY_BODY_STREAK_CONFIG_KEY: 0})
+                    if cursor.get(EMPTY_BODY_STREAK_KEY):
+                        cursor.pop(EMPTY_BODY_STREAK_KEY, None)
                     release_page_result(detail)
                     cursor["row_index"] = idx + 1
                     # A new dict every time: the same dict changed in place and assigned back is not seen as a change
@@ -2076,6 +2171,16 @@ class SearchHarvestRunner:
                         break
             else:
                 rows_new += len(new_rows)
+
+            if empty_body_stop:
+                # An empty body stopped this page. Leave the cursor on that row and the query open.
+                release_page_result(page)
+                query_row.cursor_json = dict(cursor)
+                query_row.last_run_at = datetime.now(timezone.utc)
+                if query_row.status not in ("pending",):
+                    query_row.status = "in_progress"
+                await self.db.flush()
+                break
 
             if out_of_time:
                 # Stop mid-page and give the login worker back; the cursor (this page, next row) resumes the
@@ -2823,6 +2928,15 @@ async def _run_search_harvest_locked(
     cross_slot_claim = False
     source = await _source_row(db)
     try:
+        pause_until = case_file_pause_active(await _source_config_fresh(db))
+        if pause_until:
+            await db.commit()
+            return {
+                "skipped": True,
+                "paused": True,
+                "slot": chosen,
+                "reason": f"slot paused until {pause_until}: empty judgment bodies from POST /Login/GetCaseFile",
+            }
         if query_key is None:
             # Reopen reporter-year work before claiming. Do not seed the plan here: seeding belongs
             # to the saturated-grid dispatcher, and a tick that only holds one slot must not insert

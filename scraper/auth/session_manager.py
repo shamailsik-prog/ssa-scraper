@@ -684,6 +684,29 @@ class SessionManager:
 
 
 # --------------------------------------------------------------------------- Playwright browser
+
+def classify_case_file_response(status, body) -> str:
+    """Why POST /Login/GetCaseFile did or did not return the judgment text."""
+    text = str(body or "")
+    low = text.lower()
+    try:
+        code = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        code = None
+    if code == 429 or '"throttled":true' in low.replace(" ", "") or "too quickly" in low:
+        return "throttled_429"
+    if code in (401, 403) or "/login/mainpage" in low or "session has expired" in low:
+        return "session_error"
+    if any(k in low for k in ("daily limit", "usage limit", "quota", "limit exceeded", "subscription")):
+        return "usage_limit"
+    if code is not None and code >= 500:
+        return f"server_error_{code}"
+    if code is not None and code != 200:
+        return f"http_{code}"
+    if text.strip() in ("1", ""):
+        return "site_error_or_empty"
+    return "ok"
+
 class PlaywrightBrowser:
     """Headless Chromium bound to one slot's storage state. Ordinary search-page fields are
     automated normally; verification pages are never solved."""
@@ -1293,6 +1316,22 @@ class PlaywrightBrowser:
                 except Exception:
                     pass
         if capture_case_description_modal:
+            case_file_responses: list = []
+
+            def _note_case_file(resp) -> None:
+                try:
+                    if "getcasefile" in str(resp.url or "").lower():
+                        case_file_responses.append(resp)
+                except Exception:
+                    pass
+
+            listening = False
+            if self._page is not None and hasattr(self._page, "on"):
+                try:
+                    self._page.on("response", _note_case_file)
+                    listening = True
+                except Exception:
+                    listening = False
             try:
                 modal_meta = await self._capture_case_description_modal()
                 metadata.update(modal_meta or {})
@@ -1304,6 +1343,34 @@ class PlaywrightBrowser:
                     exc,
                 )
                 metadata["case_description_modal_error"] = str(exc)[:500]
+            finally:
+                if listening and hasattr(self._page, "remove_listener"):
+                    try:
+                        self._page.remove_listener("response", _note_case_file)
+                    except Exception:
+                        pass
+            # The judgment text comes from POST /Login/GetCaseFile. A 429 there leaves the modal
+            # empty while the outer page is HTTP 200, so record that request's own status.
+            if case_file_responses:
+                last = case_file_responses[-1]
+                try:
+                    metadata["case_file_status"] = int(last.status)
+                except Exception:
+                    metadata["case_file_status"] = None
+                retry_after = None
+                try:
+                    retry_after = (last.headers or {}).get("retry-after")
+                except Exception:
+                    retry_after = None
+                if retry_after:
+                    metadata["case_file_retry_after"] = str(retry_after)[:40]
+                try:
+                    body = await last.text()
+                except Exception:
+                    body = ""
+                metadata["case_file_reason"] = classify_case_file_response(metadata.get("case_file_status"), body)
+            elif metadata.get("case_description_selector_found"):
+                metadata["case_file_reason"] = "no_getcasefile_response"
         status = resp.status if resp else 200
         ctype = (resp.headers.get("content-type", "") if resp else "")
         requested_url = url
