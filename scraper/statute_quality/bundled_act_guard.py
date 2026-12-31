@@ -396,3 +396,80 @@ def select_bundled_act(
     if not by_number and len(by_title) == 1:
         return parts[by_title[0]], len(parts)
     return None, len(parts)
+
+
+# L4: an Act whose stored sections begin with the tail of the Act printed before it
+# in the same gazette. The target Act's own opening ("An Act to ...", the preamble or
+# the enacting formula) then appears inside a later stored section, after sections that
+# belong to the preceding Act. Archival Material Act 1975 was stored this way.
+_TARGET_OPENING_RE = re.compile(
+    r"\bAn\s+Act\s+(?:to|for|further)\b|\bWHEREAS\b|\bhereby\s+enacted\b|\bIt\s+is\s+enacted\b",
+    re.IGNORECASE,
+)
+_SHORT_TITLE_CLAUSE_RE = re.compile(
+    r"\b(?:may|shall)\s+be\s+(?:called|cited\s+as)\b",
+    re.IGNORECASE,
+)
+
+
+def preceding_act_problems(name: Optional[str], sections: Sequence[Any]) -> list[str]:
+    """Hold when the target Act opens only after earlier sections of another Act."""
+    from scraper.statute_quality.promotion_guards import _section_body, _section_label
+
+    rows = [s for s in (sections or []) if isinstance(s, dict)]
+    if len(rows) < 3:
+        return []
+    # The target Act's own opening is at the start: a preamble row, or section 1 with
+    # its short-title clause, before any other numbered section.
+    for i, s in enumerate(rows):
+        label = _section_label(s).strip().casefold()
+        body = _section_body(s)
+        if label in {"preamble", "long title"}:
+            return []
+        if _TARGET_OPENING_RE.search(body) or _SHORT_TITLE_CLAUSE_RE.search(body):
+            if i == 0:
+                return []
+            before = rows[:i]
+            numbered_before = [b for b in before if re.match(r"^\d", _section_label(b))]
+            if len(numbered_before) >= 2:
+                return [
+                    "preceding_act: this Act's opening appears in stored section "
+                    f"{_section_label(s)!r} after {len(numbered_before)} earlier sections of another Act"
+                ]
+            return []
+        # A section numbered 1 here belongs to the preceding Act: the target Act's own
+        # section 1 carries its short-title clause and would have matched above.
+    return []
+
+
+# L4: schedule items stored as their own sections. A section that is not itself the
+# schedule carries the schedule heading, and the rows stored after it are the
+# schedule's numbered items. Balochistan Employment of Children Act 2021 was stored
+# this way.
+_SCHEDULE_HEADING_LINE_RE = re.compile(
+    r"(?im)^[ \t]*(?:the\s+)?(?:(?:first|second|third|fourth|fifth)\s+)?schedule\b[^\n]{0,40}$"
+)
+
+
+def schedule_as_sections_problems(sections: Sequence[Any]) -> list[str]:
+    from scraper.statute_quality.promotion_guards import (
+        _is_schedule_label,
+        _section_body,
+        _section_label,
+    )
+
+    rows = [s for s in (sections or []) if isinstance(s, dict)]
+    for i, s in enumerate(rows):
+        label = _section_label(s)
+        if _is_schedule_label(label):
+            continue
+        if not _SCHEDULE_HEADING_LINE_RE.search(_section_body(s)):
+            continue
+        later = [r for r in rows[i + 1:] if not _is_schedule_label(_section_label(r))]
+        items = [r for r in later if re.match(r"^\d{1,3}\s*[A-Z]?$", _section_label(r).strip(), re.IGNORECASE)]
+        if len(items) >= 3:
+            return [
+                f"schedule_as_sections: section {label!r} contains the schedule heading and "
+                f"{len(items)} schedule items are stored after it as sections"
+            ]
+    return []

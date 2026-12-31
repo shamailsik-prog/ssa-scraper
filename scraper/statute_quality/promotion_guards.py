@@ -1262,6 +1262,17 @@ def evaluate_promotion_guards(
     from scraper.statute_quality.bundled_act_guard import bundled_act_problems
 
     d.reasons.extend(bundled_act_problems(name, sections, source_text))
+    from scraper.statute_quality.bundled_act_guard import (
+        preceding_act_problems,
+        schedule_as_sections_problems,
+    )
+
+    d.reasons.extend(preceding_act_problems(name, sections))
+    d.reasons.extend(schedule_as_sections_problems(sections))
+    from scraper.statute_quality.source_line_gap import missing_source_lines
+
+    for line in missing_source_lines(sections, source_text)[:5]:
+        d.reasons.append(f"missing_source_line: {line!r}")
     d.source = check_source_act(name, year, source_text)
     if d.source.status == "mismatch":
         d.reasons.append("source_act_mismatch: " + d.source.detail)
