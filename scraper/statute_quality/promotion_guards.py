@@ -666,6 +666,11 @@ def source_url_mismatch(name: Optional[str], source_url: Optional[str]) -> Optio
     words = _url_words(source_url)
     if len(words) < 3:
         return None
+    # A file name is judged only when it names an instrument. Generic names such as
+    # "pakistancode-good-section" are not a different Act.
+    fname = (source_url or "").split("|", 1)[0].split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+    if not re.search(r"(?:^|[^A-Za-z])(?:act|ordinance|rules?|regulations?|code|constitution)(?:[^A-Za-z]|$)", fname, re.IGNORECASE):
+        return None
     title = normalize_statute_title(name or "")
     hits = sum(1 for w in words if w.casefold() in title)
     if hits == 0:
