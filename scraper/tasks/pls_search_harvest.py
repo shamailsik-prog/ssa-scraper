@@ -1155,6 +1155,32 @@ def case_file_pause_active(cfg, *, now=None):
     return until if until > now.isoformat() else None
 
 
+def case_file_retry_after_seconds(value, *, now=None):
+    """Seconds requested by a Retry-After header: delta-seconds or an HTTP date."""
+    if value is None:
+        return None
+    now = now or datetime.now(timezone.utc)
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        import math
+        seconds = float(raw)
+        if math.isfinite(seconds):
+            return max(0.0, seconds)
+        return None
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        at = parsedate_to_datetime(raw)
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        return max(0.0, (at - now).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 async def _source_config_fresh(db):
     source = await _source_row(db)
     cfg = (
@@ -2001,6 +2027,26 @@ class SearchHarvestRunner:
                         detail_resolved += 1
                         continue
                     route = {**route_base, "cursor": dict(cursor), "row_index": idx}
+                    # The other login slot may have received a throttle while this tick was running.
+                    active_pause = case_file_pause_active(await _source_config_fresh(self.db))
+                    if active_pause:
+                        cursor["row_index"] = idx
+                        cursor["harvest_retry_after"] = active_pause
+                        query_row.cursor_json = dict(cursor)
+                        query_row.status = "pending"
+                        query_row.last_error = (
+                            f"paused: GetCaseFile backoff until {active_pause}; cursor kept on this case"
+                        )[:1000]
+                        await self.db.commit()
+                        return {
+                            "query_key": query_row.query_key,
+                            "status": query_row.status,
+                            "paused": True,
+                            "reason": query_row.last_error,
+                            "site_total_results": site_total,
+                            "rows_seen": int(rows_seen),
+                            "staged_this_tick": staged_this_tick,
+                        }
                     detail_throttle: Optional[str] = None
                     try:
                         detail = await self.pipeline.fetch_detail(detail_url)
@@ -2040,6 +2086,13 @@ class SearchHarvestRunner:
                         slot_active=bool(getattr(self, "slot_is_active", False)),
                     ):
                         result = "non_judgment_annexure"
+                    case_file_meta = getattr(detail, "metadata", None) or {}
+                    case_file_throttled = (
+                        str(case_file_meta.get("case_file_status") or "") == "429"
+                        or case_file_meta.get("case_file_reason") == "throttled_429"
+                    )
+                    if case_file_throttled and result not in ("staged", "duplicate"):
+                        result = "empty"
                     if result in ("staged", "duplicate"):
                         drop_unmatched_gap_row(cursor, detail_url)
                     if result in ("staged", "duplicate") or detail_result_counts_as_known(result):
@@ -2107,16 +2160,26 @@ class SearchHarvestRunner:
                             cursor["empty_body_case_file_status"] = meta.get("case_file_status")
                         query_row.cursor_json = dict(cursor)
                         patch = {EMPTY_BODY_STREAK_CONFIG_KEY: streak}
-                        paused = streak >= EMPTY_BODY_PAUSE_STREAK
+                        retry_seconds = case_file_retry_after_seconds(meta.get("case_file_retry_after"))
+                        # An explicit throttle or Retry-After pauses both slots at once. Only an
+                        # empty body without such an instruction waits for three empties in a row.
+                        explicit_throttle = (
+                            str(meta.get("case_file_status") or "") == "429"
+                            or reason in ("throttled_429", "usage_limit")
+                        )
+                        paused = (
+                            streak >= EMPTY_BODY_PAUSE_STREAK
+                            or explicit_throttle
+                            or (retry_seconds is not None and retry_seconds > 0)
+                        )
                         if paused:
                             pause = EMPTY_BODY_PAUSE
-                            retry_after = meta.get("case_file_retry_after")
-                            try:
-                                if retry_after and int(retry_after) > 0:
-                                    pause = max(pause, timedelta(seconds=int(retry_after)))
-                            except (TypeError, ValueError):
-                                pass
+                            if retry_seconds is not None and retry_seconds > 0:
+                                pause = max(pause, timedelta(seconds=retry_seconds))
                             until = (datetime.now(timezone.utc) + pause).isoformat()
+                            existing_until = case_file_pause_active(cfg)
+                            if existing_until and existing_until > until:
+                                until = existing_until
                             cursor["harvest_retry_after"] = until
                             query_row.cursor_json = dict(cursor)
                             patch[CASE_FILE_PAUSE_UNTIL_KEY] = until

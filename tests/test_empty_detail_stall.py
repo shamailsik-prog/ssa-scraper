@@ -73,7 +73,7 @@ def test_reopen_script_defaults_to_dry_run():
 
 # ---------------------------------------------------------------- behavioural guard: cursor never passes an empty body
 
-def _empty_harness(db, monkeypatch, results):
+def _empty_harness(db, monkeypatch, results, metadata=None):
     from tests.test_pls_search_harvest_budget import PAGES, _runner
 
     monkeypatch.setattr(settings, "PLS_SEARCH_HARVEST_TICK_SECONDS", 0)
@@ -90,7 +90,7 @@ def _empty_harness(db, monkeypatch, results):
         return SimpleNamespace(
             html="",
             url=url,
-            metadata={"case_file_status": 429, "case_file_reason": "throttled_429", "case_file_retry_after": "3600"},
+            metadata=dict(metadata) if metadata is not None else {"case_file_status": 200, "case_file_reason": "site_error_or_empty"},
         )
 
     runner.pipeline.preserve_and_extract = preserve
@@ -119,8 +119,8 @@ async def test_empty_body_never_advances_the_cursor(db, monkeypatch):
     assert runner.pipeline.fetched_details == ["https://example.test/case/1", "https://example.test/case/2"]
     assert q.cursor_json["row_index"] == 1
     assert q.status != "done"
-    assert q.cursor_json.get("empty_body_reason") == "throttled_429"
-    assert q.cursor_json.get("empty_body_case_file_status") == 429
+    assert q.cursor_json.get("empty_body_reason") == "site_error_or_empty"
+    assert q.cursor_json.get("empty_body_case_file_status") == 200
 
     # Next tick fetches row 2 again, not row 3.
     runner = _empty_harness(db, monkeypatch, ["empty"])
@@ -129,6 +129,7 @@ async def test_empty_body_never_advances_the_cursor(db, monkeypatch):
     assert q.cursor_json["row_index"] == 1
 
     # Third empty in a row pauses the slot; cursor still on row 2, query pending with a backoff.
+    before = datetime.now(timezone.utc)
     runner = _empty_harness(db, monkeypatch, ["empty"])
     out = await runner.run_query(q, {})
     assert out.get("paused") is True
@@ -137,8 +138,8 @@ async def test_empty_body_never_advances_the_cursor(db, monkeypatch):
     cfg = await _pls_cfg(db)
     until = harvest.case_file_pause_active(cfg)
     assert until is not None
-    # Retry-After 3600 is honoured: the pause is about an hour, not 30 minutes.
-    assert datetime.fromisoformat(until) > datetime.now(timezone.utc) + timedelta(minutes=50)
+    # Without Retry-After, three empty bodies pause for the default 30 minutes.
+    assert datetime.fromisoformat(until) >= before + timedelta(minutes=30)
 
     # While paused, a tick on either slot claims nothing.
     assert harvest.case_file_pause_active({"pls_case_file_pause_until": until}) == until
@@ -185,3 +186,84 @@ def test_case_file_status_is_stored_with_the_page():
     assert 'route[key] = meta.get(key)' in src
     assert src.index("case_file_status") < src.index("record_provenance(")
 
+
+
+@pytest.mark.parametrize(
+    "metadata,minimum",
+    [
+        ({"case_file_status": 429, "case_file_reason": "throttled_429", "case_file_retry_after": "3600"}, 3600),
+        ({"case_file_status": 429, "case_file_reason": "throttled_429", "case_file_retry_after": "7200"}, 7200),
+        ({"case_file_status": 503, "case_file_reason": "server_error_503", "case_file_retry_after": "3600"}, 3600),
+        ({"case_file_status": 429, "case_file_reason": "throttled_429"}, 1800),
+    ],
+)
+async def test_first_throttle_pauses_both_slots_for_full_retry_after(db, monkeypatch, metadata, minimum):
+    from scraper.models import PlsSearchHarvestQuery
+    from scraper.tasks import pls_search_harvest as harvest
+
+    q = PlsSearchHarvestQuery(source_name="PakistanLawSite", query_key="retry-after-first", query_json={}, status="in_progress")
+    db.add(q)
+    await db.flush()
+    before = datetime.now(timezone.utc)
+    runner = _empty_harness(db, monkeypatch, ["staged", "empty"], metadata=metadata)
+    out = await runner.run_query(q, {})
+    assert out.get("paused") is True
+    assert out.get("empty_body_streak") == 1
+    assert q.cursor_json["row_index"] == 1
+    assert q.status == "pending"
+    until = harvest.case_file_pause_active(await _pls_cfg(db))
+    assert until is not None
+    assert datetime.fromisoformat(until) >= before + timedelta(seconds=minimum)
+    assert datetime.fromisoformat(q.cursor_json["harvest_retry_after"]) >= datetime.fromisoformat(until)
+
+    # Neither the next tick of either slot nor a query already running on the other slot fetches.
+    for slot in (1, 2):
+        class Lock:
+            async def release(self):
+                return None
+
+        skipped = await harvest._run_search_harvest_locked(
+            db, chosen=slot, harvest_lock=Lock(), slot=slot, query_key=None,
+            dry_run=False, max_pages=0, priority_gaps=False, redis_client=None, job_id=None,
+        )
+        assert skipped.get("paused") is True
+        assert until in skipped["reason"]
+
+    other = PlsSearchHarvestQuery(source_name="PakistanLawSite", query_key="retry-after-other", query_json={}, status="in_progress")
+    db.add(other)
+    await db.flush()
+    runner = _empty_harness(db, monkeypatch, ["staged"])
+    out = await runner.run_query(other, {})
+    assert out.get("paused") is True
+    assert runner.pipeline.fetched_details == []
+    assert other.cursor_json["row_index"] == 0
+    assert harvest.case_file_pause_active(await _pls_cfg(db)) == until
+    await db.rollback()
+
+
+def test_retry_after_parser_accepts_seconds_and_http_date():
+    from email.utils import format_datetime
+    from scraper.tasks import pls_search_harvest as harvest
+
+    now = datetime(2026, 12, 31, 14, 0, 0, tzinfo=timezone.utc)
+    assert harvest.case_file_retry_after_seconds("3600", now=now) == 3600
+    assert harvest.case_file_retry_after_seconds(format_datetime(now + timedelta(hours=2), usegmt=True), now=now) == 7200
+    assert harvest.case_file_retry_after_seconds("invalid", now=now) is None
+    assert harvest.case_file_retry_after_seconds(None, now=now) is None
+
+
+async def test_throttled_case_file_is_not_resolved_as_a_non_judgment(db, monkeypatch):
+    from scraper.models import PlsSearchHarvestQuery
+
+    q = PlsSearchHarvestQuery(source_name="PakistanLawSite", query_key="retry-after-nonjudgment", query_json={}, status="in_progress")
+    db.add(q)
+    await db.flush()
+    runner = _empty_harness(
+        db, monkeypatch, ["non_judgment"],
+        metadata={"case_file_status": 429, "case_file_reason": "throttled_429", "case_file_retry_after": "3600"},
+    )
+    out = await runner.run_query(q, {})
+    assert out.get("paused") is True
+    assert q.cursor_json["row_index"] == 0
+    assert q.status == "pending"
+    await db.rollback()
