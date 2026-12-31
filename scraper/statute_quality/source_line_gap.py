@@ -82,9 +82,7 @@ def missing_source_lines(sections: Sequence[Any], source_text: Optional[str]) ->
     if not source_text or not sections:
         return []
     stored = "\n".join(
-        str(s.get("section_text") or "")
-        + "\n" + str(s.get("section_title") or "")
-        for s in sections if isinstance(s, dict)
+        str(s.get("section_text") or "") for s in sections if isinstance(s, dict)
     )
     sw = _words(stored)
     if len(sw) < 20:
@@ -104,17 +102,15 @@ def missing_source_lines(sections: Sequence[Any], source_text: Optional[str]) ->
         k += 1
     lines = joined
     start = 0
-    found_start = False
     for i, line in enumerate(lines):
         if _BODY_START.search(line):
             start = i
-            found_start = True
             break
-    if not found_start:
-        # Without a preamble or enactment formula, skip the publication header.
+    header: set[str] = set()
+    if not any(_BODY_START.search(line) for line in lines):
         for i, line in enumerate(lines):
             if re.match(r"^\s*\[?\s*1\s*\.\s+\S", line):
-                start = i
+                header = {h for h in lines[:i] if h and h not in lines[i:]}
                 break
     seq: list[tuple[str, float]] = []
     in_notes = False
@@ -133,8 +129,6 @@ def missing_source_lines(sections: Sequence[Any], source_text: Optional[str]) ->
             continue
         if in_notes or _NOTE_CONT.search(line):
             continue
-        if _DOCUMENT_FURNITURE.match(line):
-            continue
         cov = _coverage(_words(line), g3, g2)
         if cov is None:
             continue
@@ -149,6 +143,10 @@ def missing_source_lines(sections: Sequence[Any], source_text: Optional[str]) ->
     # or another edition does not produce holes.
     if sum(present) / len(present) < 0.6:
         return []
+    titles = {
+        " ".join(_words(str(s.get("section_title") or "")))
+        for s in sections if isinstance(s, dict) and s.get("section_title")
+    }
     holes: list[str] = []
     i = 0
     while i < len(seq):
@@ -158,7 +156,14 @@ def missing_source_lines(sections: Sequence[Any], source_text: Optional[str]) ->
                 j += 1
             if i > 0 and present[i - 1] and j < len(seq) and present[j] and j - i <= 3:
                 missing = [seq[k][0] for k in range(i, j)]
-                if not all(_HEADING.match(m) for m in missing):
+                remaining = [
+                    m for m in missing
+                    if not _HEADING.match(m)
+                    and not _DOCUMENT_FURNITURE.match(m)
+                    and " ".join(_words(m)) not in titles
+                ]
+                remaining = [m for m in remaining if m not in header]
+                if remaining:
                     holes.append(" / ".join(missing)[:200])
             i = j
         else:
