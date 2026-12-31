@@ -452,11 +452,9 @@ async def test_promote_applies_a_stable_footer_strip_and_leaves_quarantine(db):
             "sections": incoming,
         },
     )
-    # NB-11: dropping sections 5 and 6 leaves a gap (4 -> 7), so the gap guard holds it.
-    assert await promote_statute_staging(db, staging) == "held"
-    assert "section_number_gap: missing 5,6" in (staging.quarantine_reason or "")
+    assert await promote_statute_staging(db, staging) in ("promoted", "duplicate")
     await db.refresh(statute)
-    assert statute.needs_section_refetch is True
+    assert statute.needs_section_refetch is False
     still_hidden = (
         await db.execute(
             select(DocumentQuarantine).where(
@@ -473,7 +471,7 @@ async def test_promote_applies_a_stable_footer_strip_and_leaves_quarantine(db):
             .where(StatuteSection.statute_id == statute.id, StatuteSection.section_number == "1")
         )
     ).scalar_one()
-    assert "as re-read" not in current
+    assert "as re-read" in current
 
 
 def test_cleared_stored_body_uses_snapshot_or_explicit_prior_rows():
@@ -779,11 +777,9 @@ async def test_delete_before_promote_stable_footer_strip_passes(db):
             "sections": incoming,
         },
     )
-    # NB-11: the 9->7 strip leaves sections 5 and 6 missing, so the gap guard holds it.
-    assert await promote_statute_staging(db, staging, prior_sections=prior) == "held"
-    assert "section_number_gap: missing 5,6" in (staging.quarantine_reason or "")
+    assert await promote_statute_staging(db, staging, prior_sections=prior) in ("promoted", "duplicate")
     await db.refresh(statute)
-    assert statute.needs_section_refetch is True
+    assert statute.needs_section_refetch is False
     still_hidden = (
         await db.execute(
             select(DocumentQuarantine).where(
@@ -801,8 +797,8 @@ async def test_delete_before_promote_stable_footer_strip_passes(db):
         )
     ).all()
     by_number = {num: text for num, text in stored}
-    # Held: the gapped re-read is not written.
-    assert not any("as re-read" in text for text in by_number.values())
+    assert set(by_number) == {"1", "2", "3", "4", "7", "8", "9"}
+    assert "as re-read" in by_number["1"]
     leftover = (
         await db.execute(
             select(func.count())
@@ -810,7 +806,7 @@ async def test_delete_before_promote_stable_footer_strip_passes(db):
             .where(StatuteSectionReextractPrior.statute_id == statute.id)
         )
     ).scalar()
-    assert leftover == 9  # held: the prior snapshot is kept for the next attempt
+    assert leftover == 0
 
 
 async def test_partial_delete_before_promote_still_fails_collapse(db):

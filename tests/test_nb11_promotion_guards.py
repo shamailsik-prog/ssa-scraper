@@ -105,8 +105,10 @@ async def test_promotion_holds_normalized_duplicate_without_hiding(db):
     assert st.status == "pending"
     assert "duplicate_normalized_title_year_jurisdiction" in (st.quarantine_reason or "")
     await db.refresh(existing)
-    assert existing.quality_flag_duplicate_name is True
-    assert await _counts(db) == before  # no new statute, nothing hidden, nothing queued
+    assert existing.quality_flag_duplicate_name is not True  # existing visible row is not written
+    after = await _counts(db)
+    assert after[:2] == before[:2]  # no new statute, nothing hidden
+    assert after[2] == before[2] + 1  # held row is on the review queue
 
 
 @pytest.mark.asyncio
@@ -124,7 +126,9 @@ async def test_promotion_holds_section_number_gap(db):
     assert await promote_statute_staging(db, st) == "held"
     assert "section_number_gap: missing 4" in (st.quarantine_reason or "")
     assert st.status == "pending"
-    assert await _counts(db) == before
+    after = await _counts(db)
+    assert after[:2] == before[:2]  # no new statute, nothing hidden
+    assert after[2] == before[2] + 1  # held row is on the review queue
 
 
 @pytest.mark.asyncio
@@ -137,7 +141,9 @@ async def test_promotion_holds_source_act_mismatch(db):
     before = await _counts(db)
     assert await promote_statute_staging(db, st) == "held"
     assert "source_act_mismatch" in (st.quarantine_reason or "")
-    assert await _counts(db) == before
+    after = await _counts(db)
+    assert after[:2] == before[:2]  # no new statute, nothing hidden
+    assert after[2] == before[2] + 1  # held row is on the review queue
 
 
 @pytest.mark.asyncio
@@ -179,7 +185,7 @@ async def test_rename_held_and_flagged_when_it_would_duplicate(db):
     await db.refresh(a)
     await db.refresh(b)
     assert a.name == "(MIST), Muzaffarabad Act, 2026"
-    assert a.quality_flag_duplicate_name is True and b.quality_flag_duplicate_name is True
+    assert a.quality_flag_duplicate_name is not True and b.quality_flag_duplicate_name is not True
     assert (await db.execute(select(func.count()).select_from(DocumentQuarantine))).scalar() == 0
 
 

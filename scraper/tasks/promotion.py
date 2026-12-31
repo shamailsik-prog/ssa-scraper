@@ -2151,6 +2151,32 @@ async def _hold_statute_staging(db: AsyncSession, st: StatutesStaging, decision)
         }
     )
     st.validation_errors = errors
+    # Review queue: a queue row a person can list and review. The staging status stays
+    # "pending" (the status check allows no "held" value without a migration) and the
+    # batch promoter only selects "extracted", so it is not promoted again. Nothing is
+    # quarantined or hidden: no document_quarantine row is written.
+    queued = (
+        await db.execute(
+            select(QuarantineQueue).where(
+                QuarantineQueue.statutes_staging_id == st.id,
+                QuarantineQueue.reviewed.is_(False),
+                QuarantineQueue.kind == "statute_hold",
+            )
+        )
+    ).scalars().first()
+    if queued is None:
+        db.add(
+            QuarantineQueue(
+                statutes_staging_id=st.id,
+                source_name=st.source_name,
+                source_url=st.source_url,
+                kind="statute_hold",
+                extracted_title=getattr(st, "extracted_title", None),
+                reason=decision.reason_text[:1000],
+                details={"hold": True, "reasons": list(decision.reasons), "notes": list(getattr(decision, "notes", []) or [])},
+                confidence_score=st.confidence_score,
+            )
+        )
     await db.flush()
     logger.info("statute promotion held for staging %s: %s", st.id, decision.reason_text)
     return "held"
@@ -2164,10 +2190,13 @@ async def rename_statute(
     new_year: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Rename a stored statute unless the new normalized title + year + jurisdiction
-    already belongs to another visible statute. On a collision the rename is not applied
-    and both rows are flagged (quality_flag_duplicate_name). Nothing is hidden or deleted.
+    already belongs to another visible statute, or the exact name is already used by any
+    row, hidden ones included (uq_statute_name). The target and candidate rows are locked
+    FOR UPDATE. On a collision the rename is not applied and no row is flagged, hidden or deleted.
     """
-    statute = (await db.execute(select(Statute).where(Statute.id == statute_id))).scalars().first()
+    statute = (
+        await db.execute(select(Statute).where(Statute.id == statute_id).with_for_update())
+    ).scalars().first()
     if statute is None:
         return {"result": "missing"}
     new_name = (new_name or "").strip()
@@ -2177,11 +2206,17 @@ async def rename_statute(
     rows = await _visible_statute_identity_rows(db)
     dups = find_normalized_duplicates(new_name, year, statute.jurisdiction, rows, exclude_id=statute.id)
     if dups:
-        statute.quality_flag_duplicate_name = True
-        for other in (await db.execute(select(Statute).where(Statute.id.in_(dups)))).scalars().all():
-            other.quality_flag_duplicate_name = True
-        await db.flush()
+        # Existing rows are not flagged; the rename itself is simply not applied.
         return {"result": "held", "reason": "duplicate_normalized_title_year_jurisdiction", "duplicate_ids": [str(x) for x in dups]}
+    # uq_statute_name is on the exact name and includes hidden rows, which the
+    # visible duplicate check does not see.
+    exact = (
+        await db.execute(
+            select(Statute.id).where(Statute.name == new_name, Statute.id != statute.id).with_for_update()
+        )
+    ).scalars().first()
+    if exact is not None:
+        return {"result": "held", "reason": "exact_name_taken", "duplicate_ids": [str(exact)]}
     statute.name = new_name
     statute.canonical_name_key = _statute_canonical_name_key_for_name(new_name)
     if new_year is not None:
@@ -2573,11 +2608,13 @@ async def promote_statute_staging(
             },
         )
         return "quarantined"
+    guard_prior_sections = None
     if not created_new_statute and statute is not None:
         # Re-extract onto a stored body. Live rows and the delete capture are
         # merged, so a partial delete still counts the missing sections.
         # FAIL restores those missing numbers and does not clear document_quarantine.
         live_rows, before_rows = await before_rows_for_promote(db, statute.id, prior_sections)
+        guard_prior_sections = before_rows
         decision = gate_section_reextract(before_rows, parseable_sections)
         if not decision.may_apply:
             if _parseable_rows(before_rows):
@@ -2614,6 +2651,7 @@ async def promote_statute_staging(
     guard_source_text = st.raw_text or "\n".join(
         str(x.get("section_text") or "") for x in parseable_sections if isinstance(x, dict)
     )
+    source_text_absent = not (st.raw_text or "").strip()
     guard_decision = evaluate_promotion_guards(
         name=name,
         year=incoming_year,
@@ -2622,14 +2660,24 @@ async def promote_statute_staging(
         source_text=guard_source_text,
         existing_rows=await _visible_statute_identity_rows(db),
         target_id=guard_target.id if guard_target is not None else None,
+        prior_sections=guard_prior_sections,
+        source_url=st.source_url,
     )
+    if source_text_absent:
+        # No source text was captured (for example a scan that was never OCR'd into
+        # raw_text). The source checks then only see the stored sections, so they
+        # cannot find a section the source has and the stored copy lacks. The row is
+        # not held for that alone, but the reason is recorded.
+        guard_decision.notes = [n for n in (getattr(guard_decision, "notes", []) or []) if not n.startswith("source_unreadable")]
+        guard_decision.notes.append("source_unreadable: no source text captured; source checks saw the stored sections only")
     if guard_decision.hold:
-        if guard_decision.duplicate_ids:
-            for other in (
-                await db.execute(select(Statute).where(Statute.id.in_(guard_decision.duplicate_ids)))
-            ).scalars().all():
-                other.quality_flag_duplicate_name = True
+        # The existing visible duplicate is not written: only the incoming staging row is held.
         return await _hold_statute_staging(db, st, guard_decision)
+    guard_notes = list(getattr(guard_decision, "notes", []) or [])
+    if guard_notes:
+        errors = list(st.validation_errors or []) if isinstance(st.validation_errors, list) else []
+        errors.append({"hold": False, "notes": guard_notes})
+        st.validation_errors = errors
     if created_new_statute:
         act_no = data.get("act_no")
         detail_url = data.get("detail_url")

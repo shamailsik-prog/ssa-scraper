@@ -77,12 +77,14 @@ def test_text_ending_mid_sentence_is_reported_once():
     assert sum(1 for r in d.reasons if "mid_sentence" in r or r.startswith("truncated_ending")) == 1
 
 
-def test_unbalanced_quotes_are_held():
+def test_unbalanced_quotes_are_reported_not_held():
+    # Audit item 4: an odd quote count is report-only unless other evidence holds the row.
     stored = [dict(s) for s in FULL]
     stored[1]["section_text"] = '2. In the said Act, for the words "thirty the words "ninety" shall be substituted.'
     assert unbalanced_quotes(stored)
     d = _eval(stored, SOURCE)
-    assert any(r.startswith("unbalanced_quotes") for r in d.reasons)
+    assert not any(r.startswith("unbalanced_quotes") for r in d.reasons)
+    assert any(n.startswith("unbalanced_quotes_report_only") for n in d.notes)
 
 
 def test_balanced_curly_quotes_pass():
