@@ -101,8 +101,14 @@ def page_throttle_reason(page: Any) -> Optional[str]:
         return "Retry-After"
     html = str(getattr(page, "html", "") or "")
     if html and len(html) < 200_000 and "archivedpatientgrid" not in html.lower():
-        low = html.lower()
-        if any(k in low for k in ("too many requests", "rate limit exceeded", "you are sending requests too quickly")):
+        from scraper.pls_case_classification import is_judgment_body, visible_text
+
+        if meta.get("case_file_reason") == "ok" and is_judgment_body(meta.get("case_description_modal_text")):
+            return None
+        low = visible_text(html).lower()
+        if len(low) <= 2000 and not is_judgment_body(low) and any(
+            k in low for k in ("too many requests", "rate limit exceeded", "you are sending requests too quickly")
+        ):
             return "rate-limit page"
     return None
 

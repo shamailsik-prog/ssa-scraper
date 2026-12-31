@@ -260,3 +260,21 @@ def _retire_orphaned_login_jobs_at_start(sender=None, **_kwargs) -> None:
         logger.info("login-session worker start: retired %s orphaned running job(s)", retired)
     except Exception as exc:  # never keep the worker from starting
         logger.warning("could not retire orphaned login-session jobs at start: %s", exc)
+
+
+from celery.signals import worker_init, worker_shutting_down
+
+
+@worker_init.connect
+def _clear_stale_drain_marker(**_kwargs) -> None:
+    from scraper.worker_drain import clear_drain
+
+    clear_drain()
+
+
+@worker_shutting_down.connect
+def _notify_children_of_warm_shutdown(sender=None, **_kwargs) -> None:
+    if str(sender or "").startswith("scraper-login@"):
+        from scraper.worker_drain import request_drain
+
+        request_drain()

@@ -112,6 +112,7 @@ from scraper.pls_search_harvest_core import (
     unmapped_harvest_reason,
     years_for_plan,
 )
+from scraper.worker_drain import drain_requested
 from scraper.tasks.pakistanlawsite import (
     CaseFilePaused,
     PacingBudgetExceeded,
@@ -1226,7 +1227,13 @@ def search_page_throttle_reason(page: Any) -> Optional[str]:
         return f"HTTP {code}"
     html = str(getattr(page, "html", "") or "")
     if html and len(html) < 200_000 and _THROTTLE_TEXT_RE.search(html):
-        if "archivedpatientgrid" not in html.lower():
+        from scraper.pls_case_classification import is_judgment_body
+
+        captured = meta.get("case_description_modal_text")
+        if (
+            "archivedpatientgrid" not in html.lower()
+            and not (meta.get("case_file_reason") == "ok" and is_judgment_body(captured))
+        ):
             return "rate-limit page"
     return None
 
@@ -1776,6 +1783,8 @@ class SearchHarvestRunner:
         self.slot_is_active = False
 
     async def _pace_sleep(self) -> None:
+        if drain_requested():
+            return
         lo = float(self.pacing_profile["login_delay_min"])
         hi = float(self.pacing_profile["login_delay_max"])
         await self.pipeline.sleep(random.uniform(lo, hi))
@@ -2057,6 +2066,12 @@ class SearchHarvestRunner:
                         if id(row) in fresh_ids and (row.get("detail_url") or row.get("pdf_url")):
                             detail_resolved += 1
                         continue
+                    if drain_requested():
+                        logger.info("PLS search harvest %s: worker shutting down; cursor kept on row %s", query_row.query_key, idx)
+                        cursor["row_index"] = idx
+                        query_row.cursor_json = dict(cursor)
+                        out_of_time = True
+                        break
                     detail_url = row.get("detail_url") or row.get("pdf_url")
                     keys = citation_keys_for_row(row)
                     if not detail_url:
@@ -2365,7 +2380,7 @@ class SearchHarvestRunner:
                     await self.db.commit()
                     await self._pace_sleep()
                     await self._maybe_recycle_browser()
-                    if deadline is not None and time.monotonic() >= deadline and idx + 1 < len(rows):
+                    if (drain_requested() or (deadline is not None and time.monotonic() >= deadline)) and idx + 1 < len(rows):
                         out_of_time = True
                         break
             else:
@@ -2742,7 +2757,7 @@ class SearchHarvestRunner:
                 query_row.status = "in_progress"
                 query_row.last_error = f"pages {page_idx - 2} and {page_idx - 1} repeated rows of earlier pages; pagination stopped for this run"[:1000]
                 break
-            if deadline is not None and time.monotonic() >= deadline:
+            if drain_requested() or (deadline is not None and time.monotonic() >= deadline):
                 out_of_time = True
                 query_row.status = "in_progress"
                 break
@@ -3294,7 +3309,7 @@ async def _run_search_harvest_locked(
 def _continue_slot(result: Dict[str, Any]) -> Optional[int]:
     """The slot whose next tick is queued at once: a tick that worked a row and was not paused (a spent page
     budget, a lost login, the memory guard) or skipped. Anything else waits for the beat."""
-    if not settings.PLS_SEARCH_HARVEST_CONTINUE:
+    if not settings.PLS_SEARCH_HARVEST_CONTINUE or drain_requested():
         return None
     if result.get("skipped") or result.get("paused") or not result.get("query_key"):
         return None
