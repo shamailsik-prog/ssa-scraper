@@ -84,6 +84,8 @@ _EDITORIAL = re.compile(
     r"|\bdeclared\s+in\s+force\b"
     r"|\bomi+t+ed\s+vide\b"
     r"|\bomitted\s+by\s+ibid\b"
+    r"|\bthis\s+(?:clause|section|sub-?section|proviso|explanation)\s+has\s+been\s+amended\b"
+    r"|^\s*as\s+to\s+.{0,180}\bsee\b"
     r"|^\s*for\b.{0,100}\bsee\s+(?:different|the|local|notification|gaz)"
     r")"
 )
@@ -208,21 +210,26 @@ def _layout(source_text: str) -> tuple[list[str], list[int], bool]:
         if "\f" in marked:
             text = marked
             paged = True
+    tables = _table_lines(source_text) | _two_column_table_lines(source_text) | _amount_table_lines(source_text)
     lines: list[str] = []
     pages: list[int] = []
+    table_flags: list[bool] = []
     for p, page in enumerate(text.split("\f")):
         raw = page.split("\n")
         cleaned = _remove_margins(raw)
-        for l in cleaned:
+        for original, l in zip(raw, cleaned):
+            is_table = _table_key(original) in tables or _table_key(l) in tables
             l = " ".join(l.split())
             if not l:
                 continue
             if lines and pages[-1] == p and re.search(r"[A-Za-z]-$", lines[-1]) and re.match(r"[a-z]", l):
                 lines[-1] = lines[-1][:-1] + l
+                table_flags[-1] = table_flags[-1] or is_table
             else:
                 lines.append(l)
                 pages.append(p)
-    return lines, pages, paged
+                table_flags.append(is_table)
+    return lines, pages, paged, table_flags
 
 
 def _operative_start(lines: list[str]) -> Optional[int]:
@@ -254,10 +261,14 @@ def _operative_start(lines: list[str]) -> Optional[int]:
     return None
 
 
+def _table_key(line: str) -> str:
+    return " ".join(line.replace("\u00ad", "").replace("\xa0", " ").split())
+
+
 def _table_lines(source_text: str) -> set[str]:
     """Lines in multi-column tables, identified before whitespace is collapsed."""
     found: set[str] = set()
-    for page in source_text.replace("\xa0", " ").expandtabs(8).split("\f"):
+    for page in source_text.replace("\u00ad", "").replace("\xa0", " ").expandtabs(8).split("\f"):
         raw = [l for l in page.splitlines() if l.strip()]
         multi: list[int] = []
         for i, line in enumerate(raw):
@@ -273,12 +284,89 @@ def _table_lines(source_text: str) -> set[str]:
             for j in range(max(0, i - 1), min(len(raw), i + 4)):
                 segs = _segments(raw[j].rstrip())
                 if len(segs) >= 2:
-                    found.add(" ".join(raw[j].split()))
+                    found.add(_table_key(raw[j]))
                     cleaned = _remove_margins([raw[j]])[0]
-                    found.add(" ".join(cleaned.split()))
+                    found.add(_table_key(cleaned))
     found.discard("")
     return found
 
+
+
+
+def _amount_table_lines(source_text: str) -> set[str]:
+    """Rate tables whose columns were collapsed to single spaces under an Amount header."""
+    found: set[str] = set()
+    for page in source_text.replace("\u00ad", "").replace("\xa0", " ").expandtabs(8).split("\f"):
+        raw = page.splitlines()
+        i = 0
+        while i < len(raw):
+            if not re.fullmatch(r"\s*Amount\s*", raw[i]):
+                i += 1
+                continue
+            found.add(_table_key(raw[i]))
+            j = i + 1
+            seen = 0
+            while j < len(raw):
+                line = raw[j]
+                if re.match(r"(?i)\s*Provided\b", line):
+                    break
+                if re.match(r"\s*\(\d+\)\s+[A-Z]", line) and seen:
+                    break
+                if re.match(r"(?i)\s*(?:page\s+\d+\s+of\s+\d+|volume\b)", line):
+                    j += 1
+                    continue
+                if line.strip():
+                    found.add(_table_key(line))
+                    found.add(_table_key(_remove_margins([line])[0]))
+                    seen += 1
+                j += 1
+            i = j
+    found.discard("")
+    return found
+
+def _two_column_table_lines(source_text: str) -> set[str]:
+    """Aligned two-column rate tables, including continuation lines of one column."""
+    found: set[str] = set()
+    for page in source_text.replace("\u00ad", "").replace("\xa0", " ").expandtabs(8).split("\f"):
+        raw = page.splitlines()
+        nonempty = [(i, l) for i, l in enumerate(raw) if l.strip()]
+        starts: list[tuple[int, int]] = []
+        for pos, (i, line) in enumerate(nonempty):
+            segs = _segments(line.rstrip())
+            if len(segs) < 2:
+                continue
+            right = segs[-1]
+            left = segs[-2]
+            if right[0] - left[1] < 3 or right[0] < 28:
+                continue
+            if len(right[2]) > 48:
+                continue
+            starts.append((pos, right[0]))
+        used = set()
+        for pos, col in starts:
+            if pos in used:
+                continue
+            cluster = [(p, c) for p, c in starts if abs(c - col) <= 3 and abs(p - pos) <= 18]
+            if len(cluster) < 3:
+                continue
+            lo = min(p for p, _ in cluster)
+            hi = max(p for p, _ in cluster)
+            block = nonempty[lo:hi + 1]
+            text = " ".join(l for _, l in block)
+            if not re.search(r"(?i)\b(?:percent|per\s+cent|Rs\.?|rupees|nil|amount)\b", text):
+                continue
+            for p, _ in cluster:
+                used.add(p)
+            for _, line in block:
+                segs = _segments(line.rstrip())
+                if not segs:
+                    continue
+                if len(segs) == 1 and segs[0][0] < col - 8 and len(segs[0][2]) > 55:
+                    continue
+                found.add(_table_key(line))
+                found.add(_table_key(_remove_margins([line])[0]))
+    found.discard("")
+    return found
 
 def _norm_furniture(line: str) -> str:
     return re.sub(r"\d+", "#", " ".join(line.lower().split()))
@@ -319,7 +407,7 @@ def _ignored_lines(
             begin = i
             for j in range(i - 1, max(ids[0], i - 4) - 1, -1):
                 prev = lines[j]
-                if re.fullmatch(r"[*†‡\d]{1,3}", prev) or re.fullmatch(r"[_—–-]{4,}", prev):
+                if re.fullmatch(r"[*†‡\dlI]{1,3}", prev) or re.fullmatch(r"[_—–-]{4,}", prev):
                     begin = j
                     break
                 if re.match(r"^(?:\d{1,3}\s+|[*†‡]\s*)(?:The|In|For|See|Vide|Between|Original|This|Section|Clause|Sub)\b", prev):
@@ -352,7 +440,7 @@ def _ignored_lines(
                     continue
                 line = lines[i]
                 nxt = lines[ids[pos + 1]]
-                if not re.fullmatch(r"(?:\d{1,3}|[*†‡])", line):
+                if not re.fullmatch(r"(?:\d{1,3}|[lI]|[*†‡])", line):
                     continue
                 if nxt.startswith(("[", "(", "]")):
                     continue
@@ -534,14 +622,13 @@ def missing_source_lines(sections: Sequence[Any], source_text: Optional[str]) ->
     )
     whole = _letters(stored)
 
-    lines, pages, paged = _layout(source_text)
+    lines, pages, paged, table_flags = _layout(source_text)
     start = _operative_start(lines)
     if start is None:
         return []
     ignored = _ignored_lines(lines, pages, paged, start)
-    tables = _table_lines(source_text)
     for i in range(start, len(lines)):
-        if lines[i] in tables:
+        if table_flags[i]:
             ignored.add(i)
 
     titles = {

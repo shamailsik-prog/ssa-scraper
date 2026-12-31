@@ -221,3 +221,42 @@ def test_historical_text_reproduced_in_unpaged_footnote_does_not_hold():
     source, _, _, stored = statute(reproduced + dropped)
     stored[2]["section_text"] = stored[2]["section_text"].replace(dropped, "")
     assert any(dropped.strip() in x for x in missing_source_lines(stored, source))
+
+
+
+def _fixture(name):
+    import gzip
+    path = FIX / name
+    if str(path).endswith(".gz"):
+        data = json.loads(gzip.open(path, "rt", encoding="utf-8").read())
+    else:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    return data["sections"], data["source"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "finance_interleaved.json",
+        "finance_columns.json",
+        "cpc_appendix.json",
+        "ppc_footnote.json",
+        "vaccination_footnote.json",
+    ],
+)
+def test_table_and_footnote_false_holds_stay_clear(name):
+    sections, source = _fixture(name)
+    assert missing_source_lines(sections, source) == []
+
+
+def test_footnote_after_letter_marker_does_not_hold():
+    note = (
+        "l\n"
+        "As to punishment for an offence under s. 354 enquired into by a Council of Elders "
+        "in a Punjab Frontier District, in the N.W.F.P. or in Baluchistan see\n"
+        "the Frontier Crime Regulation, 1901 (3 of 1901), s.12.\n"
+        "\f\n"
+        "Page 2 of 3\n"
+    )
+    source, _, _, stored = statute(note)
+    assert missing_source_lines(stored, source) == []
