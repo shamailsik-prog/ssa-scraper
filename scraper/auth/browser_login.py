@@ -60,6 +60,16 @@ class LoginSession:
     last_autofill: Optional[Dict[str, Any]] = None
 
     async def start(self) -> None:
+        try:
+            await self._start()
+        except BaseException:
+            # Launch, context, page, screencast or the login page load failed, timed out or was
+            # cancelled: close whatever was already created so no Chromium is left running.
+            # close() never raises, so the original error or cancellation propagates unchanged.
+            await self.close()
+            raise
+
+    async def _start(self) -> None:
         from playwright.async_api import async_playwright
 
         self._pw = await async_playwright().start()
@@ -398,19 +408,30 @@ class LoginSession:
             logger.debug("settle: %s", exc)
 
     async def close(self) -> None:
+        """Close the page, context, browser and Playwright driver. Never raises: a failure or a
+        cancellation during teardown is logged and the next object is still closed. Safe to call
+        more than once."""
         self.status = "closed"
-        for step in (
-            lambda: self._cdp.send("Page.stopScreencast") if self._cdp else None,
-            lambda: self._context.close() if self._context else None,
-            lambda: self._browser.close() if self._browser else None,
-            lambda: self._pw.stop() if self._pw else None,
-        ):
+        cdp, page, context, browser, pw = self._cdp, self._page, self._context, self._browser, self._pw
+        self._cdp = self._page = self._context = self._browser = self._pw = None
+        steps = (
+            ("screencast", lambda: cdp.send("Page.stopScreencast") if cdp is not None else None),
+            ("page", lambda: page.close() if page is not None else None),
+            ("context", lambda: context.close() if context is not None else None),
+            ("browser", lambda: browser.close() if browser is not None else None),
+            ("driver", lambda: pw.stop() if pw is not None else None),
+        )
+        for name, step in steps:
             try:
                 r = step()
                 if r is not None:
                     await asyncio.wait_for(r, timeout=15.0)
-            except Exception:
-                pass
+            except asyncio.TimeoutError:
+                logger.warning("login session %s: %s did not close within 15s", self.source_name, name)
+            except asyncio.CancelledError:
+                logger.warning("login session %s: %s close was cancelled; closing the rest", self.source_name, name)
+            except Exception as exc:
+                logger.warning("login session %s: %s close failed: %s", self.source_name, name, str(exc)[:300])
 
 
 class LoginSessionRegistry:
@@ -492,6 +513,15 @@ class LoginSessionRegistry:
             return False
         await sess.close()
         return True
+
+    async def close_all(self) -> int:
+        """Close every open human-login browser (API shutdown). Returns how many were closed."""
+        async with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for sess in sessions:
+            await sess.close()
+        return len(sessions)
 
     def status(self) -> Dict[str, Any]:
         return {name: {"status": s.status, "slot": s.slot_number, "started_at": s.started_at.isoformat(), "url": s.last_url} for name, s in self._sessions.items() if s.status != "closed"}
