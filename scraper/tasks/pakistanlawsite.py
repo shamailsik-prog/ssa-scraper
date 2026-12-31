@@ -1657,6 +1657,13 @@ class PakistanLawSitePipeline:
         'non_judgment' or 'empty' and are not queued as judgments.
         """
         html = page.html
+        # Keep the background POST /Login/GetCaseFile status and reason with the stored page, so an
+        # empty body can be told apart later (429 throttle, session error, usage limit, changed page).
+        meta = page.metadata or {}
+        if isinstance(route, dict):
+            for key in ("case_file_status", "case_file_reason", "case_file_retry_after"):
+                if meta.get(key) is not None:
+                    route[key] = meta.get(key)
         html_prov = await record_provenance(
             self.db,
             source=self.source,

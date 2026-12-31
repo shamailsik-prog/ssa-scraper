@@ -910,7 +910,10 @@ UNRESOLVED_SAMPLES_LIMIT = 50
 # fetch_error (including Error Code 700) is not in this set. A narrow annexure stub
 # is rewritten to non_judgment_annexure, which this set then counts as known, only
 # after two qualifying misses on an active slot.
-_DETAIL_KNOWN_RESULTS = frozenset({"non_judgment", "empty", "empty_body", "headnote"})
+# "empty" is deliberately absent: an empty case-description body is what a throttled
+# POST /Login/GetCaseFile leaves behind (HTTP 429, MAIN from 15:19:56 PKT 31 Dec 2026), so it is
+# retried, not counted as resolved.
+_DETAIL_KNOWN_RESULTS = frozenset({"non_judgment", "headnote"})
 # Same wording as the short-text quarantine, so a short annexure body and a 700
 # page can share one attempt counter.
 ANNEXURE_SHORT_TEXT_REASON = f"judgment text shorter than {SHORT_TEXT_MIN_CHARS} characters"
@@ -927,9 +930,11 @@ def detail_result_counts_as_known(result: str) -> bool:
     two-try unresolved stamp still applies.
     """
     text = str(result or "").strip().lower()
+    if text.startswith("empty"):
+        return False
     if text in _DETAIL_KNOWN_RESULTS:
         return True
-    return text.startswith("non_judgment") or text.startswith("empty")
+    return text.startswith("non_judgment")
 
 
 def search_gap_detail_result(
